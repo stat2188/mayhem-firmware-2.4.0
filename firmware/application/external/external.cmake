@@ -253,8 +253,11 @@ set(EXTCPPSRC
 	external/blackjack/ui_blackjack.cpp
 
 	#battleship  256 byte
-	external/battleship/main.cpp
-	external/battleship/ui_battleship.cpp
+	# Disabled: game. Uses the POCSAG2 (PPO2) and FSKTX (PFSK) baseband
+	# images, which are shared with the internal POCSAG and AFSK TX apps,
+	# so those images stay enabled in firmware/baseband/CMakeLists.txt.
+	#external/battleship/main.cpp
+	#external/battleship/ui_battleship.cpp
 
 	#ert 3040 bytes - has common with baseband, could be renamed the namespace, so both could have it, but not kept in fw.
 	external/ert/main.cpp
@@ -282,8 +285,10 @@ set(EXTCPPSRC
 	external/bht_tx/bht.cpp
 
 	#morse_practice - 80 byte flash - bc of array initializers
-	external/morse_practice/main.cpp
-	external/morse_practice/ui_morse_practice.cpp
+	# Disabled with the other Morse apps. Uses the PABP (audio beep) baseband,
+	# which stays enabled for audio_test/metronome/tuner.
+	#external/morse_practice/main.cpp
+	#external/morse_practice/ui_morse_practice.cpp
 
 	#adult_toys_controller  144 bytes 
 	external/adult_toys_controller/main.cpp
@@ -302,12 +307,16 @@ set(EXTCPPSRC
 	external/siggen/ui_siggen.cpp
 
 	#morse_radio
-	external/morse_radio/main.cpp
-	external/morse_radio/ui_morse_radio.cpp
+	# Disabled together with its dedicated PMRS baseband image
+	# (firmware/baseband/CMakeLists.txt). No other app uses it.
+	#external/morse_radio/main.cpp
+	#external/morse_radio/ui_morse_radio.cpp
 
 	#morseradiotx
-	external/morseradiotx/main.cpp
-	external/morseradiotx/ui_morse_radiotx.cpp
+	# Disabled together with its dedicated PMRT baseband image
+	# (firmware/baseband/CMakeLists.txt). No other app uses it.
+	#external/morseradiotx/main.cpp
+	#external/morseradiotx/ui_morse_radiotx.cpp
 
   	external/keeloqtx/main.cpp
   	external/keeloqtx/ui_keeloqtx.cpp
@@ -404,20 +413,20 @@ set(EXTAPPLIST
 	fpv_detect
 	spaceinv
 	blackjack
-	battleship
+	#battleship   # disabled: game (sources commented above)
 	ert
 	epirb_rx
 	epirb_tx
 	soundboard
 	game2048
 	bht_tx
-	morse_practice
+	#morse_practice   # disabled: Morse app family (sources commented above)
 	adult_toys_controller
 	flex_rx
 	subcarrx
 	siggen
-	morse_radio
-	morseradiotx
+	#morse_radio      # disabled: Morse app family (sources commented above)
+	#morseradiotx     # disabled: Morse app family (sources commented above)
 	keeloqtx
 	rtty_rx
 	rtty_tx

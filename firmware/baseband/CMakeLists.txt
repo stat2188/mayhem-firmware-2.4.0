@@ -698,10 +698,12 @@ DeclareTargets(PSCD subcar)
 
 ### Morse RX Decoder
 
-set(MODE_CPPSRC
-    proc_morse.cpp
-)
-DeclareTargets(PMRS morse)
+# Disabled: only the external morse_radio app used the PMRS image. That app
+# is commented out in firmware/application/external/external.cmake.
+# set(MODE_CPPSRC
+#     proc_morse.cpp
+# )
+# DeclareTargets(PMRS morse)
 
 
 ### RTTY RX
@@ -729,10 +731,12 @@ set(MODE_INCDIR
 
 ### Morse TX
 
-set(MODE_CPPSRC
-    proc_morsetx.cpp
-)
-DeclareTargets(PMRT morsetx)
+# Disabled: only the external morseradiotx app used the PMRT image. That app
+# is commented out in firmware/application/external/external.cmake.
+# set(MODE_CPPSRC
+#     proc_morsetx.cpp
+# )
+# DeclareTargets(PMRT morsetx)
 
 ### Time Sink
 

@@ -19,13 +19,47 @@
  * Boston, MA 02110-1301, USA.
  */
 
+#include <string.h>
+
 #include "usb_serial_cdc.h"
+#include "usb_serial_descriptor.h"
 #include "usb_serial_endpoints.h"
 #include "usb_serial_event.hpp"
 
 uint32_t EVT_MASK_USB = EVENT_MASK(8);
 
 extern void usb0_isr(void);
+
+/*
+ * The hackrf submodule used by this tree (b80cddb, upstream "next") no longer
+ * statically initialises the global usb_device. It defines it in .bss and
+ * fills it from a per-board constant (usb_device_hackrf_one) inside
+ * hackrf_usb.c, guarded by IS_HACKRF_ONE. Mayhem builds with -DHACKRF_ONE
+ * (not -DIS_HACKRF_ONE), so that constant is not even compiled here.
+ *
+ * Result without this block: usb_device.descriptor == NULL, GET_DESCRIPTOR
+ * schedules a transfer from a NULL pointer and the host reports
+ * "Device Descriptor Request Failed" (Windows Code 43).
+ *
+ * The values below are the same ones the pinned hackrf revision (38e082b)
+ * used to carry in its static usb_device initialiser, and they are what
+ * Mayhem's usb_serial_descriptor.c provides.
+ *
+ * usb_device_t has const-qualified members, so it cannot be copy-assigned;
+ * memcpy() is required.
+ */
+extern usb_configuration_t* usb_configurations[];
+
+static const usb_device_t usb_device_mayhem = {
+    .descriptor = usb_descriptor_device,
+    .descriptor_strings = usb_descriptor_strings,
+    .qualifier_descriptor = usb_descriptor_device_qualifier,
+    .configurations = &usb_configurations,
+    .configuration = 0,
+    .wcid_string_descriptor = wcid_string_descriptor,
+    .wcid_feature_descriptor = wcid_feature_descriptor,
+    .wcid_extended_properties_descriptor = 0,
+};
 
 static Thread* thread_usb_event = NULL;
 
@@ -85,6 +119,9 @@ void usb_configuration_changed(usb_device_t* const device) {
 }
 
 void setup_usb_serial_controller(void) {
+    /* Restore the device description before the controller is started. */
+    memcpy(&usb_device, &usb_device_mayhem, sizeof(usb_device));
+
     usb_set_configuration_changed_cb(usb_configuration_changed);
     usb_peripheral_reset();
 
