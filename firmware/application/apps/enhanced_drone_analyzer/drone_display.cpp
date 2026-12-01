@@ -2,6 +2,7 @@
 #include <cstring>
 #include <cstdio>
 #include <string_view>
+#include <array>
 
 #include "drone_display.hpp"
 #include "ui_font_fixed_5x8.hpp"
@@ -93,6 +94,12 @@ struct DisplayBuffers {
     // SRAM: +480 B BSS (no heap, no stack).
     uint8_t composite_rendered[COMPOSITE_SIZE]{};
     uint8_t sweep2_rendered[COMPOSITE_SIZE]{};
+    // NOTE (RAM audit): the four scanner-view overlay buffers that used to
+    // live here (sweep/sweep2 x persist/rendered, 4 x 240 B = 960 B BSS) are
+    // GONE with the magenta envelope line — see the note at the top of
+    // drone_scanner_ui.cpp. Gate markers need no per-column shadow: they are
+    // a handful of point glyphs re-painted in full at the end of EVERY band
+    // render (render_gate_overlay), so the incremental diff cannot erode them.
 };
 static DisplayBuffers s_dd;
 
@@ -184,6 +191,7 @@ DroneDisplay::DroneDisplay(const Rect parent_rect) noexcept
     // Incremental spectrum render shadows (non-owning, point into s_dd BSS).
     band1_.shadow = s_dd.composite_rendered;
     band2_.shadow = s_dd.sweep2_rendered;
+    // (env_shadow is gone with the envelope overlay — see DisplayBuffers.)
     set_parent_rect(parent_rect);
     set_status_text(STATUS_READY);
 }
@@ -1065,6 +1073,10 @@ void DroneDisplay::set_composite_data(const uint8_t* data, size_t size) noexcept
     set_dirty();
 }
 
+// ============================================================================
+// GATE-VERDICT storage setters (see gate_activity.hpp)
+// ============================================================================
+
 void DroneDisplay::reset_composite_persistence() noexcept {
     // Drop EMA state so the next set_composite_data() rebuilds the buffer from
     // scratch (it enters the "not initialized" branch and copies the raw data).
@@ -1077,6 +1089,9 @@ void DroneDisplay::reset_composite_persistence() noexcept {
     sweep2_persist_initialized_ = false;
     sweep2_noise_floor_ = 0;
     sweep2_noise_floor_valid_ = false;
+    // Gate markers are per-pass state owned by DroneScannerUI
+    // (SweepWindow::gate_verdict_count, cleared in SweepWindow::reset());
+    // nothing to reset here — set_gate_verdicts() carries change detection.
     dirty_flags_ = DIRTY_ALL;
     set_dirty();
     // DO NOT null composite_data_ or composite_data_size_ here.
@@ -1169,15 +1184,54 @@ uint8_t DroneDisplay::apply_shelf_offset(uint8_t nf) const noexcept {
 // the same draw order inline)
 // ============================================================================
 
+// ============================================================================
+// Smoothing line (display-domain max envelope) — file-static helper
+// ============================================================================
+
+/**
+ * @brief Post-window maximum of column i over [i-r, i+r], clamped to [0,n).
+ * @param data RAW composite (pre-floor) — the caller subtracts the noise
+ *             floor AFTER, which is equivalent to subtracting first: floor(.)
+ *             is monotone, so floor(max(w)) == max(floor(w)) over the window.
+ * @param n    Column count on screen (bar_count, may be < COMPOSITE_SIZE).
+ * @param r    Radius in COLUMNS (0 ⇒ window is {i} ⇒ returns data[i] with no
+ *             behavioural change — radius-0 parity falls out of the formula).
+ * @note Stack: ~16 bytes (3 registers). Flash: ~60 B (inlined ×2). No heap,
+ *       no FP, integer-only max.
+ */
+static inline uint8_t smoothed_column(
+    const uint8_t* data,
+    uint16_t n,
+    uint16_t i,
+    uint8_t r
+) noexcept {
+    uint16_t lo = (i > r) ? static_cast<uint16_t>(i - r) : uint16_t{0};
+    uint16_t hi = static_cast<uint16_t>(i + r);
+    if (hi >= n) hi = static_cast<uint16_t>(n - 1);
+    uint8_t m = data[lo];
+    for (uint16_t j = static_cast<uint16_t>(lo + 1); j <= hi; ++j) {
+        if (data[j] > m) m = data[j];
+    }
+    return m;
+}
+
 void DroneDisplay::draw_bar_with_envelope(
     Painter& painter,
     uint16_t x,
     uint16_t y,
     uint16_t bar_height,
     uint32_t color,
+    uint16_t line_y,
+    bool line_active,
     EnvelopeState& state
 ) noexcept {
-    if (color == COLOR_BACKGROUND || bar_height == 0) {
+    // ---- Bar (raw column, threshold-gated colour — unchanged) ----
+    if (color != COLOR_BACKGROUND && bar_height != 0) {
+        draw_rectangle(painter, x, y, 1, bar_height, color);
+    }
+
+    // ---- White smoothing line: incoming connector + vertex dot ----
+    if (!line_active) {
         state.gap_count++;
         if (state.gap_count > EnvelopeState::MAX_GAP) {
             state.prev_valid = false;
@@ -1185,22 +1239,19 @@ void DroneDisplay::draw_bar_with_envelope(
         return;
     }
 
-    draw_rectangle(painter, x, y, 1, bar_height, color);
-
-    // Envelope: draw connector from previous active pixel, then dot.
-    if (state.prev_valid && state.gap_count == 0 && y != state.prev_y) {
-        const uint16_t lo = (y < state.prev_y) ? y : state.prev_y;
-        const uint16_t hi = (y < state.prev_y) ? state.prev_y : y;
-        draw_rectangle(painter, x, lo, 1, hi - lo + 1, COLOR_TEXT);
-    } else if (state.prev_valid && state.gap_count > 0
-               && state.gap_count <= EnvelopeState::MAX_GAP) {
-        const uint16_t lo = (y < state.prev_y) ? y : state.prev_y;
-        const uint16_t hi = (y < state.prev_y) ? state.prev_y : y;
-        draw_rectangle(painter, x, lo, 1, hi - lo + 1, COLOR_TEXT);
+    // Connector drawn AT column x from (line[i-1], line[i]) — the cross-column
+    // dependency the incremental diff must expand by (radius + 1).
+    // NOTE: `gap_count > MAX_GAP` implies !prev_valid (the branch above), so
+    // the combined condition is the legacy two-branch form verbatim.
+    if (state.prev_valid && (state.gap_count > 0 || line_y != state.prev_y)) {
+        const uint16_t lo = (line_y < state.prev_y) ? line_y : state.prev_y;
+        const uint16_t hi = (line_y < state.prev_y) ? state.prev_y : line_y;
+        draw_rectangle(painter, x, lo, 1, static_cast<uint16_t>(hi - lo + 1),
+                       COLOR_TEXT);
     }
-    draw_rectangle(painter, x, y, 1, 1, COLOR_TEXT);
+    draw_rectangle(painter, x, line_y, 1, 1, COLOR_TEXT);  // vertex ON the bin
 
-    state.prev_y = y;
+    state.prev_y = line_y;
     state.prev_valid = true;
     state.gap_count = 0;
 }
@@ -1264,12 +1315,17 @@ void DroneDisplay::render_composite_full_band(
     // noise_floor parameter allows per-band noise floor in dual-sweep mode.
     const uint8_t display_threshold = min_color_power_;
 
-    // White envelope state: connects bar tops (classical spectrum analyzer look).
-    // Envelope only draws on above-threshold bars — eliminates the sub-threshold
-    // white dot line that previously appeared at the chart bottom.
-    // Stack: ~6 bytes (EnvelopeState struct).
+    // White SMOOTHING-LINE state: trace points are the (2r+1)-column max
+    // envelope of the composite (r = smooth_radius_, 0 = raw vertices), on the
+    // bars' own floor-subtracted scale so line >= bar tops by construction.
+    // Stack: ~6 bytes (EnvelopeState) + ~16 bytes (loop locals) → frame stays
+    // well under the 512 B budget.
+    // NOTE: the second EnvelopeState (the magenta scanner-view overlay) is
+    // gone with that overlay — see the RAM-audit note at the top of
+    // drone_scanner_ui.cpp.
     const uint16_t envelope_y0 = static_cast<uint16_t>(chart_start_y + chart_height);
     EnvelopeState envelope{envelope_y0, false, 0};
+    const uint8_t radius = smooth_radius_;
 
     for (uint16_t i = 0; i < bar_count; ++i) {
         uint8_t power = composite_data[i];
@@ -1296,11 +1352,29 @@ void DroneDisplay::render_composite_full_band(
         const uint16_t final_height = (bar_height > 0) ? bar_height : 1;
         const uint16_t y = chart_start_y + chart_height - final_height;
 
-        draw_bar_with_envelope(painter, x, y, final_height, color, envelope);
+        // LINE: smoothed trace point, same floor + same height mapping as the
+        // bar (floor(max) == max(floor), monotone) ⇒ line never sinks below
+        // the bar top it covers — drawn ON the bin, over the raw column.
+        const uint8_t line_raw = smoothed_column(composite_data, bar_count, i, radius);
+        const uint8_t line_power = (line_raw > noise_floor)
+            ? static_cast<uint8_t>(line_raw - noise_floor)
+            : uint8_t{0};
+        const bool line_active = (line_power >= display_threshold);
+        uint16_t line_h = (static_cast<uint16_t>(line_power) * chart_height) >> 8;
+        if (line_h == 0) line_h = 1;
+        const uint16_t line_y = chart_start_y + chart_height - line_h;
 
-        // Shadow = exactly what was drawn: the post noise-floor value fully
-        // determines color, bar height and dot of this column (1 byte/column).
+        draw_bar_with_envelope(painter, x, y, final_height, color,
+                               line_y, line_active, envelope);
+
+        // Shadow = exactly what was drawn for the BAR series: the post
+        // noise-floor value fully determines color, bar height and (at
+        // radius 0) the dot of this column (1 byte/column). The line is
+        // DERIVED — never shadowed, recomputed from the shadowed series.
         band.shadow[i] = power;
+        // (Scanner-view envelope overlay removed — see the RAM-audit note at
+        // the top of drone_scanner_ui.cpp. Gate markers are drawn BELOW, after
+        // the whole bar trace.)
     }
 
     // Real-time scan-head marker: 1-px white vertical line at current pixel_index.
@@ -1311,6 +1385,16 @@ void DroneDisplay::render_composite_full_band(
     } else {
         band.marker_on_screen = -1;
     }
+
+    // GATE ACTIVITY: markers last, exactly like the scan-head marker, so a
+    // glyph is never overdrawn by a bar. Cheap to re-run every full render
+    // (this path already paints the entire chart) — and it MUST run here,
+    // because the incremental path delegates to this function whenever its
+    // shadows are invalid.
+    render_gate_overlay(painter,
+                        chart_start_x, chart_start_y, chart_w, chart_height,
+                        title_start, title_end, noise_floor,
+                        composite_data, composite_size);
 
     // Snapshot every screen-visible input — mismatch later forces full repaint.
     band.shadow_valid = true;
@@ -1423,77 +1507,113 @@ void DroneDisplay::render_composite_partial_band(
         return;
     }
 
-    // ---- NEIGHBOUR-AWARE INCREMENTAL REDRAW (data may have changed) ----
+    // ---- INCREMENTAL REDRAW, neighbour+radius aware (two passes) ----------
     //
-    // The white envelope connector for the transition (i-1 → i) is drawn AT
-    // COLUMN i, spanning [min(top[i-1],top[i]), max(...)]:
+    // Pixels AT column i = bar[i] + dot(line[i]) + connector(line[i-1]→
+    // line[i]), with line[k] = max p[k-r .. k+r] (r = smooth_radius_, 0 = the
+    // raw vertex line). A delta at column j therefore moves the pixels of
+    // columns k ∈ [j-r, j+r+1]:
+    //     bar at k:            k = j
+    //     line[k] window:      k ∈ [j-r, j+r]
+    //     connector at k (uses line[k-1]): k-1 ∈ [j-r, j+r] → k ∈ [j-r+1, j+r+1]
+    // union = [j-r, j+r+1]. Columns outside that window for EVERY delta j are
+    // pixel-identical to the screen — skipping them is EXACT, not heuristic.
     //
-    //     connector(i) = f(top[i-1], top[i])   // cross-column dependency
+    // r = 0 ⇒ marks = {j} ∪ {j+1} ≡ the legacy rule (Δp[i] ∨ Δp[i-1]), so
+    // the default config is byte-for-byte the previous renderer.
     //
-    // A naive per-column diff keyed on `p != shadow[i]` misses the case where
-    // top[i-1] moves while top[i] stays equal — the connector AT COLUMN i
-    // must move but the column is not selected (the old "envelope line goes
-    // stale" defect that motivated a full repaint). The neighbour-aware rule
-    //
-    //     redraw(i) ⟺ Δp[i] ∨ Δp[i-1]
-    //
-    // covers the dependency exactly: a column is redrawn when its OWN top
-    // changed (bar + outgoing connector) OR its LEFT neighbour's top changed
-    // (incoming connector). Δp[i-1] is tracked through loop state
-    // `prev_changed` — zero extra memory. The envelope state below is
-    // replayed over EVERY column (changed or not), mirroring the full-render
-    // loop, so any redrawn column is pixel-identical to a full repaint.
+    // The FIRST design (one contiguous [minΔ-r-1, maxΔ+r] range) was rejected:
+    // Δ columns are SPARSE (max-hold only rises: scan-head region + rare new
+    // peaks) and a spanning range would repaint the whole chart, destroying the
+    // incremental behaviour this path exists for — hence the sparse bitmask.
     //
     // Old marker column must be restored from shadow (the white marker line
     // is on screen, but shadow holds the true data pixels for that column).
-    // A column that is both marker-restore AND data-redraw is drawn once
-    // (single branch) with the NEW data; the marker is re-drawn on top below
-    // when the column still hosts the live scan head.
+    // GATE MARKERS need no bookkeeping here: they are re-painted in full by
+    // render_gate_overlay() at the END of this function, so any column this
+    // loop clears gets its glyph back in the same paint.
+    //
+    // Stack: ~56 bytes (marks 30 + EnvelopeState 6 + scalars/lanes ~20).
+    // SRAM: 0 persistent. Flash: ~400 B. No heap, no FP.
     const int16_t restore_col =
         (band.marker_on_screen != scan_head) ? band.marker_on_screen : -1;
 
     const uint8_t display_threshold = min_color_power_;
+    const uint8_t radius = smooth_radius_;
 
-    // White envelope state — advanced over EVERY column (unchanged ones too),
-    // exactly mirroring the full-render loop in draw_bar_with_envelope(), so
-    // redrawn columns redraw their connector from the true neighbour top.
-    // Stack: ~6 bytes.
+    // ---- PASS 1: mark every column whose pixels can change ----
+    std::array<uint8_t, (COMPOSITE_SIZE + 7) / 8> marks{};  // 30 B, zero-init
+    if (data_changed) {
+        for (uint16_t j = 0; j < bar_count; ++j) {
+            uint8_t p = composite_data[j];
+            p = (p > noise_floor) ? static_cast<uint8_t>(p - noise_floor)
+                                  : static_cast<uint8_t>(0);
+            if (p == band.shadow[j]) continue;
+            const uint16_t from =
+                (j > radius) ? static_cast<uint16_t>(j - radius) : uint16_t{0};
+            uint32_t to = static_cast<uint32_t>(j) + radius + 1u;
+            if (to >= static_cast<uint32_t>(bar_count)) {
+                to = static_cast<uint32_t>(bar_count) - 1u;
+            }
+            for (uint32_t k = from; k <= to; ++k) {
+                marks[static_cast<size_t>(k >> 3)] |=
+                    static_cast<uint8_t>(1u << (k & 7u));
+            }
+        }
+    }
+    if (restore_col >= 0 && static_cast<uint16_t>(restore_col) < bar_count) {
+        marks[static_cast<size_t>(restore_col >> 3)] |=
+            static_cast<uint8_t>(1u << (restore_col & 7));
+    }
+
+    // ---- PASS 2: replay the LINE state over EVERY column, draw MARKED ones.
+    // The state must advance for unmarked columns too: the connector at a
+    // marked column i is drawn from line[i-1], whose column may never redraw.
+    // Stack: ~6 bytes (EnvelopeState) + ~16 bytes (loop locals).
     const uint16_t envelope_y0 = static_cast<uint16_t>(chart_start_y + chart_height);
     EnvelopeState env{envelope_y0, false, 0};
-
-    bool prev_changed = false;
 
     for (uint16_t i = 0; i < bar_count; ++i) {
         uint8_t p = composite_data[i];
         p = (p > noise_floor) ? static_cast<uint8_t>(p - noise_floor) : static_cast<uint8_t>(0);
 
-        const bool changed = (p != band.shadow[i]);
-        // Own top moved (bar + outgoing connector) OR left neighbour moved
-        // (incoming connector at this column depends on top[i-1]).
-        const bool redraw = data_changed && (changed || prev_changed);
-        const bool is_restore =
-            (restore_col >= 0) && (static_cast<uint16_t>(restore_col) == i);
+        // LINE series: same floor + same height mapping as draw_bar_with_envelope.
+        const uint8_t line_raw = smoothed_column(composite_data, bar_count, i, radius);
+        const uint8_t line_power = (line_raw > noise_floor)
+            ? static_cast<uint8_t>(line_raw - noise_floor)
+            : static_cast<uint8_t>(0);
+        const bool line_active = (line_power >= display_threshold);
+        uint16_t line_h = (static_cast<uint16_t>(line_power) * chart_height) >> 8;
+        if (line_h == 0) line_h = 1;
+        const uint16_t line_y = chart_start_y + chart_height - line_h;
 
-        const uint16_t bar_h_raw = (static_cast<uint16_t>(p) * chart_height) >> 8;
-        const uint16_t bar_h = (bar_h_raw > 0) ? bar_h_raw : 1;
-        const uint16_t y = chart_start_y + chart_height - bar_h;
+        const bool redraw =
+            (marks[static_cast<size_t>(i >> 3)] & static_cast<uint8_t>(1u << (i & 7u))) != 0;
 
-        if (redraw || is_restore) {
+        if (redraw) {
             const uint16_t x = chart_start_x + i;
             draw_rectangle(painter, x, chart_start_y, 1, chart_height, COLOR_BACKGROUND);
             if (p >= display_threshold) {
-                // Same draw order as draw_bar_with_envelope: bar → connector → dot.
+                // Same colour ladder as draw_bar_with_envelope (bar first).
                 uint32_t color = COLOR_LOW_THREAT;
                 if (p > 200)      color = COLOR_CRITICAL_THREAT;
                 else if (p > 150) color = COLOR_HIGH_THREAT;
                 else if (p > 100) color = COLOR_MEDIUM_THREAT;
+                const uint16_t bar_h_raw = (static_cast<uint16_t>(p) * chart_height) >> 8;
+                const uint16_t bar_h = (bar_h_raw > 0) ? bar_h_raw : 1;
+                const uint16_t y = chart_start_y + chart_height - bar_h;
                 draw_rectangle(painter, x, y, 1, bar_h, color);
-                if (env.prev_valid && (env.gap_count > 0 || y != env.prev_y)) {
-                    const uint16_t lo = (y < env.prev_y) ? y : env.prev_y;
-                    const uint16_t hi = (y < env.prev_y) ? env.prev_y : y;
-                    draw_rectangle(painter, x, lo, 1, hi - lo + 1, COLOR_TEXT);
+            }
+            // White line ON the bin: same order as draw_bar_with_envelope —
+            // bar → connector → dot.
+            if (line_active) {
+                if (env.prev_valid && (env.gap_count > 0 || line_y != env.prev_y)) {
+                    const uint16_t lo = (line_y < env.prev_y) ? line_y : env.prev_y;
+                    const uint16_t hi = (line_y < env.prev_y) ? env.prev_y : line_y;
+                    draw_rectangle(painter, x, lo, 1,
+                                   static_cast<uint16_t>(hi - lo + 1), COLOR_TEXT);
                 }
-                draw_rectangle(painter, x, y, 1, 1, COLOR_TEXT);
+                draw_rectangle(painter, x, line_y, 1, 1, COLOR_TEXT);
             }
             // Live scan-head marker column was just cleared above — re-draw
             // the white marker ON TOP (full repaint does the same: bars first,
@@ -1505,10 +1625,10 @@ void DroneDisplay::render_composite_partial_band(
             band.shadow[i] = p;
         }
 
-        // Advance envelope state for EVERY column — pixel-identical semantics
-        // to the full render path.
-        if (p >= display_threshold) {
-            env.prev_y = y;
+        // Advance line state for EVERY column — pixel-identical semantics to
+        // the full render path (line_active ⇔ p >= threshold at radius 0).
+        if (line_active) {
+            env.prev_y = line_y;
             env.prev_valid = true;
             env.gap_count = 0;
         } else {
@@ -1517,7 +1637,6 @@ void DroneDisplay::render_composite_partial_band(
                 env.prev_valid = false;
             }
         }
-        prev_changed = changed;
     }
 
     // Marker diff: at most one white 1×chart_height line per band.
@@ -1530,6 +1649,16 @@ void DroneDisplay::render_composite_partial_band(
             band.marker_on_screen = -1;
         }
     }
+
+    // GATE ACTIVITY: repaint the whole marker set AFTER the incremental loop,
+    // which may have cleared the very columns carrying glyphs. Every call
+    // repaints every marker, so no old-set bookkeeping is needed — and the
+    // verdict set only changes at pass end (DIRTY_SPEC → full render below),
+    // so this runs against a stable set otherwise.
+    render_gate_overlay(painter,
+                        chart_start_x, chart_start_y, chart_w, chart_height,
+                        title_start, title_end, noise_floor,
+                        composite_data, composite_size);
 }
 
 /// @brief Legacy entry point — delegates to full band render (compat wrapper).
@@ -1666,13 +1795,13 @@ void DroneDisplay::render_dual_composite(
 
     if (full) {
         render_composite_full_band(painter, band1_, composite_data_, composite_data_size_,
-                                   start_x, start_y, width, band_h,
-                                   scan_head_position_[0], nf1,
-                                   sweep_freq_start_, sweep_freq_end_);
+                                    start_x, start_y, width, band_h,
+                                    scan_head_position_[0], nf1,
+                                    sweep_freq_start_, sweep_freq_end_);
         render_composite_full_band(painter, band2_, sweep2_data_, sweep2_data_size_,
-                                   start_x, start_y + band_h, width, band_h,
-                                   scan_head_position_[1], nf2,
-                                   sweep2_freq_start_, sweep2_freq_end_);
+                                    start_x, start_y + band_h, width, band_h,
+                                    scan_head_position_[1], nf2,
+                                    sweep2_freq_start_, sweep2_freq_end_);
     } else {
         // Incremental: each band redraws only its changed columns (+ marker).
         render_composite_partial_band(painter, band1_, composite_data_, composite_data_size_,

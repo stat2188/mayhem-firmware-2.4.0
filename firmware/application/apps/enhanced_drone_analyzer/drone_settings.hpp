@@ -78,6 +78,57 @@ private:
     size_t selected_index_{0};
 };
 
+/**
+ * @brief Caption set drawn from a compile-time table in Flash — 0 B of heap
+ * @note Drop-in replacement for ui::Labels in this view only, for the same
+ *       reason CfarModeSelector above replaces ui::OptionsField.
+ * @note WHY: ui::Labels owns a std::vector<Label> where
+ *       Label = Point(4) + std::string(24) + Color(2) = 32 B after padding
+ *       (sizeof(std::string) is confirmed by the pair<size> note at the top
+ *       of this header: 196 B / 7 entries = 28 B = 24 + 4). This view's 23
+ *       captions (10 in labels_ + 13 in labels_shape_) therefore cost
+ *       736 B of payload plus two block headers = 752 B of heap, taken from
+ *       the SAME arena that `new DroneSettingsView` allocates from (see the
+ *       MEMORY BUDGET note in drone_scanner_ui.hpp) — and the vector is grown
+ *       inside the very constructor the two-stage heap probe in
+ *       drone_scanner_ui.cpp is trying to fund. Every caption in this view is
+ *       a string literal with Color::white() that is never re-set after
+ *       construction, so the entries live in Flash (.rodata) and the widget
+ *       keeps only a pointer plus a count (8 B, inside the view object).
+ * @note Heap: 0 B (ui::Labels cost 752 B here). SRAM: 8 B per instance, both
+ *       instances inside DroneSettingsView. Flash: 12 B per entry.
+ * @note Uses the inherited hidden() switch only — deliberately NO
+ *       set_labels(), because no caption here ever changes. A caption that
+ *       must change at runtime belongs in ui::Labels, not here.
+ */
+class StaticLabels : public ui::Widget {
+public:
+    struct Entry {
+        ui::Point pos;
+        const char* text;
+        ui::Color color;
+    };
+
+    StaticLabels(const Entry* entries, size_t count) noexcept
+        : ui::Widget(),
+          entries_{entries},
+          count_{count} {
+    }
+
+    StaticLabels(const StaticLabels&) = delete;
+    StaticLabels(StaticLabels&&) = delete;
+    StaticLabels& operator=(const StaticLabels&) = delete;
+    StaticLabels& operator=(StaticLabels&&) = delete;
+
+    void paint(ui::Painter& painter) override;
+    void getAccessibilityText(std::string& result) override;
+    void getWidgetName(std::string& result) override;
+
+private:
+    const Entry* entries_;
+    size_t count_;
+};
+
 class DroneSettingsView : public ui::View {
 public:
     explicit DroneSettingsView(NavigationView& nav, const ScanConfig& config, DroneScanner* scanner_ptr, DroneDisplay* display = nullptr) noexcept;
@@ -102,12 +153,12 @@ private:
     // Always-visible captions (scan/volume, match radius, miss tolerance,
     // threat ladder). Kept separate from labels_shape_ so that the whole
     // shape-filter/CFAR caption set can be hidden together with its fields.
-    ui::Labels labels_;
+    StaticLabels labels_;
 
     // Captions belonging to the SpDet-gated block (CFAR row + shape-filter
     // rows). Hidden/shown together with the gated NumberFields/Checkboxes —
     // otherwise they would float with no fields next to them.
-    ui::Labels labels_shape_;
+    StaticLabels labels_shape_;
 
     ui::NumberField field_scan_interval_;
     ui::NumberField field_rssi_threshold_;
@@ -169,6 +220,11 @@ private:
     // on jagged slopes so phantom crests stop spawning false detections
     // inside one physical emission; uncheck = legacy raw path)
     ui::Checkbox check_spectrum_envelope_;
+
+    // Width of that same envelope: radius 1..4 → 3/5/7/9-tap window (±r FFT
+    // BINS in the detector, ±r CHART COLUMNS on the sweep chart — divergence
+    // documented at DroneDisplay::set_smooth_radius). Shape block, row 9.
+    ui::NumberField field_spectrum_smooth_;
 
     // Median filter toggle
     ui::Checkbox check_median_enabled_;

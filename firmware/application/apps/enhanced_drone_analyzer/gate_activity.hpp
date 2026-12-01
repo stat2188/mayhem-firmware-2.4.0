@@ -1,0 +1,315 @@
+#ifndef GATE_ACTIVITY_HPP
+#define GATE_ACTIVITY_HPP
+
+#include <cstdint>
+#include <cstddef>
+#include <array>
+#include <string_view>
+
+#include "constants.hpp"
+#include "drone_types.hpp"
+#include "ui_widget.hpp"
+#include "ui_font_fixed_5x8.hpp"
+
+namespace drone_analyzer {
+
+/**
+ * @brief Bitmask slots for the shape-chain gates this module visualizes.
+ *
+ * BIT POSITIONS are display slots (bit0..bit11); the ENUM NAMES carry the
+ * detector's own step numbering (EDA README §14 chain,
+ * scanner.cpp::apply_shape_filters) so the two can be diffed line by line:
+ *
+ *   slot  scanner step         gate
+ *   ----  -------------  ------------------------------------------
+ *    0    Step 3  Margin        peak must clear the entry gate
+ *    1    Step 5  Min Width     minimum emission width in bins
+ *    2    Step 6  Max Width     maximum emission width in bins
+ *    3    Step 7  Sharpness     inverted-V: peak_margin*100/avg_margin
+ *    4    Step 8  Peak Ratio    the RAT setting: margin*10/width
+ *    5    Step 9  Valley Depth  flanks must stay BELOW the depth
+ *    6    Step 10 Flatness      flat-top share must stay <= the limit
+ *    7    Step 11 Symmetry      min/max flank width >= the limit
+ *    8    Step 13 Neighbor      ┐ Steps 13-15 are post-filter trackers
+ *    9    Step 15 RSSI-var      │ (multi-frame state the UI thread has
+ *   10    Step 14 Mahalanobis   │ none of); Step 12 is in-frame but needs
+ *   11    Step 12 Kurtosis      ┘ its own scratch pass — none of the four
+ *                                are evaluated here (see
+ *                                evaluate_candidate_gates).
+ *
+ * Step 4 is the width MEASUREMENT shared by Steps 5-11, not a gate — it has
+ * no slot of its own. Steps 13-15 run outside apply_shape_filters entirely.
+ *
+ * @note The underlying type MUST stay wide enough for all twelve bits. It
+ *       was `uint8_t`: the four post-filter enumerators (1u<<8 .. 1u<<11)
+ *       did not fit, and `gates_passed_mask |= static_cast<uint8_t>(...)`
+ *       narrowed them to 0 — a silent no-op for every one of those steps.
+ *       Both this enum and GateVerdict::gates_passed_mask are 16-bit now.
+ */
+enum class ShapeGateBit : uint16_t {
+    Step3_Margin       = 1u << 0,
+    Step5_MinWidth     = 1u << 1,
+    Step6_MaxWidth     = 1u << 2,
+    Step7_Sharpness    = 1u << 3,
+    Step8_PeakRatio    = 1u << 4,
+    Step9_Valley       = 1u << 5,
+    Step10_Flatness    = 1u << 6,
+    Step11_Symmetry    = 1u << 7,
+    Step13_Neighbor    = 1u << 8,
+    Step15_RSSIVar     = 1u << 9,
+    Step14_Mahalanobis = 1u << 10,
+    Step12_Kurtosis    = 1u << 11,
+};
+
+/** @brief Per-candidate shape-chain gate verdict (16 bytes SRAM).
+ *  Records which shape steps cleared or rejected a detection candidate, the
+ *  measured metrics, and the candidate's absolute RF — so the UI can place a
+ *  marker on the spectrum without re-deriving bin geometry at paint time.
+ *
+ *  No heap, no virtuals, no FP. All integers.
+ */
+struct GateVerdict {
+    uint8_t  bin{};               ///< FFT bin index (0-255) of the candidate peak
+    uint8_t  power{};             ///< Peak power at that bin (0-255, pre-shelf)
+    uint8_t  margin{};            ///< peak - noise_floor (units)
+    uint8_t  width{};             ///< Measured emission width in bins (Step 4)
+    uint16_t gates_passed_mask{}; ///< ShapeGateBit slots that did NOT reject
+    int8_t   reject_reason{-1};   ///< -1  = cleared Steps 3-11,
+                                  ///<  0..11 = ShapeGateBit slot of the step
+                                  ///<          that rejected first,
+                                  ///< 0x7F = not evaluated (null data, or a
+                                  ///<          bin outside every sideband)
+    uint8_t  pad{};               ///< Aligns `freq` to 8 bytes (struct = 16 B)
+    FreqHz   freq{0};             ///< Absolute RF of the peak (Hz); 0 = no RF
+                                  ///< placeable (DC spike / underflow).
+
+    [[nodiscard]] bool passed_all() const noexcept { return reject_reason == -1; }
+    [[nodiscard]] bool step_passed(ShapeGateBit bit) const noexcept {
+        return (gates_passed_mask & static_cast<uint16_t>(bit)) != 0;
+    }
+    /** @brief Value equality — consumed by DroneDisplay::set_gate_verdicts()
+     *  change detection (an identical re-push must NOT force a repaint).
+     *  Compares every field incl. `pad`, which is zero-initialised by every
+     *  producer, so padding bytes are stable.
+     */
+    [[nodiscard]] bool operator==(const GateVerdict& o) const noexcept {
+        return bin == o.bin && power == o.power && margin == o.margin
+            && width == o.width && gates_passed_mask == o.gates_passed_mask
+            && reject_reason == o.reject_reason && pad == o.pad && freq == o.freq;
+    }
+};
+
+/** @brief Gate overlay limits for spectrum visualization (Flash-resident).
+ *  These are the boundaries the UI draws on the spectrum so the user sees
+ *  what the gates would accept or reject.
+ *  @note RAW ScanConfig user values — populate straight from
+ *        DroneScanner::config_ (spectrum_min_width, spectrum_max_width,
+ *        spectrum_valley_depth, ...). The ONE exception is margin_gate:
+ *        see its field comment.
+ *        Sens-mode easing (eased_*_limit, w²) is deliberately NOT applied;
+ *        see the KNOWN DIVERGENCES note on evaluate_candidate_gates.
+ *  @note Every field: 0 = that gate is off.
+ */
+struct GateOverlay {
+    uint8_t  margin_gate{};       ///< Step-3 entry gate (units above noise floor).
+                                  ///< Pass the detector's EFFECTIVE gate for the
+                                  ///< frame — DroneScanner::shape_gate_margin_try() —
+                                  ///< NOT the raw config margin: at Sens > 75 with
+                                  ///< Sens-mode OFF the detector scales its gate up
+                                  ///< by (Sens−75)/2, and the raw value would make
+                                  ///< this mirror LOOSER than the detector (false
+                                  ///< green). 0 = gate off (mutex contention on the
+                                  ///< _try accessor → fall back to the raw config
+                                  ///< value at the call site).
+    uint8_t  maxw_limit{};        ///< Step-6 MaxW width cap in bins (0 = disabled)
+    uint8_t  valley_limit{};      ///< Step-9 flank-max margin must be < this (0 = off)
+    uint8_t  flatness_limit{};    ///< Step-10 flatness % must be <= this (0 = off)
+    uint8_t  symmetry_limit{};    ///< Step-11 symmetry % must be >= this (0 = off)
+    uint8_t  sharpness_limit{};   ///< Step-7 sharpness x100 must be >= this (0 = off)
+    uint8_t  ratio_limit{};       ///< Step-8 Rat: margin*10/width must be >= this
+                                  ///< (0 = disabled — DEFAULT_SPECTRUM_PEAK_RATIO
+                                  ///< is 0, so Rat is inert until the user sets it)
+    uint8_t  minw_limit{};        ///< Step-5 MinW in bins. The detector enforces
+                                  ///< config_.spectrum_min_width UNCONDITIONALLY,
+                                  ///< so pass that value (0 = reject nothing).
+};
+
+/** @brief Maximum concurrent gate verdicts we can visualize (top-K CFAR peaks).
+ *  8 verdicts × 16 B = 128 B SRAM. Stored as a DroneDisplay member (128 B of
+ *  the heap-allocated scanner view) and passed by reference to the renderer
+ *  (128 B of stack at most) — never a heap allocation.
+ */
+constexpr size_t MAX_GATE_VERDICTS = 8;
+
+/** @brief Gate verdicts each sweep window keeps for its pass (top-K by margin).
+ *  4 × 16 B = 64 B + a counter per window. At pass end the pair's two windows
+ *  are copied into MAX_GATE_VERDICTS (4+4 = 8 in dual mode, at most the 4 the
+ *  single enabled window kept otherwise — a window can never store more than
+ *  GATE_VERDICTS_PER_WINDOW), so the display array is never overflowed.
+ */
+constexpr size_t GATE_VERDICTS_PER_WINDOW = 4;
+
+/** @brief Convert a ShapeGateBit to a single-character label for on-screen display.
+ *  @return Pointer to Flash-resident NUL-terminated string (1 char + NUL).
+ */
+[[nodiscard]] inline const char* gate_step_label(ShapeGateBit bit) noexcept {
+    switch (bit) {
+        case ShapeGateBit::Step3_Margin:       return "M";
+        case ShapeGateBit::Step5_MinWidth:     return "W";
+        case ShapeGateBit::Step6_MaxWidth:     return "X";
+        case ShapeGateBit::Step7_Sharpness:    return "S";
+        case ShapeGateBit::Step8_PeakRatio:    return "R";
+        case ShapeGateBit::Step9_Valley:       return "V";
+        case ShapeGateBit::Step10_Flatness:    return "F";
+        case ShapeGateBit::Step11_Symmetry:    return "Y";
+        case ShapeGateBit::Step13_Neighbor:    return "N";
+        case ShapeGateBit::Step15_RSSIVar:     return "r";
+        case ShapeGateBit::Step14_Mahalanobis: return "G";
+        case ShapeGateBit::Step12_Kurtosis:    return "K";
+    }
+    return "?";
+}
+
+/** @brief Color for a gate step: green = passed, red = rejected, grey = not evaluated.
+ *  @param passed true if the step passed.
+ *  @return RGBA color constant from constants.hpp.
+ */
+[[nodiscard]] inline uint32_t gate_step_color(bool passed) noexcept {
+    return passed ? COLOR_LOW_THREAT : COLOR_CRITICAL_THREAT;
+}
+
+/**
+ * @brief Evaluate the in-frame shape chain (Steps 3-11) for ONE candidate.
+ * @param spectrum  256-bin raw FFT power of ONE slice (read-only).
+ * @param bin       Candidate peak bin (0-255).
+ * @param f_center  Slice center of the frame `spectrum` came from — the only
+ *                  input that turns `bin` into the absolute RF stored in
+ *                  verdict.freq (a sweep window spans many 20 MHz slices, so
+ *                  bin→Hz is meaningless without the slice it was captured in).
+ * @param noise_floor p25 shelf of the usable bins.
+ * @param overlay   Gate limits — RAW ScanConfig values, 0 = gate off.
+ * @param verdict   Output: pass/fail per step + metrics + absolute frequency.
+ * @return false when a step rejected (verdict.reject_reason = slot index),
+ *         true when the candidate cleared Steps 3-11.
+ * @note  Full semantics, cost budget and the list of deliberate divergences
+ *        from scanner.cpp::apply_shape_filters() live with the definition in
+ *        gate_activity.cpp — one doc, one author.
+ * @note  Wired: DroneScannerUI::evaluate_gate_verdicts() is the producer (it
+ *        owns the frame and its slice center), DroneDisplay the consumer.
+ *        The producer runs on exactly the frames process_spectrum_sweep() was
+ *        charged for, so the overlay can never claim a look the detector did
+ *        not take. Ranking top-K BEFORE this call bounds its cost to
+ *        GATE_VERDICTS_PER_WINDOW chain runs per slice.
+ * @note  Divergence (5): `spectrum` is the RAW slice, while the detector
+ *        smooths it first when ScanConfig::spectrum_envelope_enabled is ON.
+ *        The width walk can therefore differ on a jagged slope — by ONE bin
+ *        at the default envelope radius, and by UP TO
+ *        ScanConfig::spectrum_smooth_radius bins (<= 4) when the "Smt:" knob
+ *        in Settings widens the window to 2r+1 taps — the same class of
+ *        divergence as (1)-(4) below, accepted deliberately (mirroring the
+ *        smoothing would need a second 256 B scratch buffer, which is exactly
+ *        what the RAM audit removed). FOLLOW-UP if the widened knob ever shows
+ *        in the field: a transient (2r+1)-bin local window on the stack
+ *        inside evaluate_candidate_gates (~200 B, zero persistent SRAM) would
+ *        re-sync the mirror without resurrecting the removed buffers.
+ */
+[[nodiscard]] bool evaluate_candidate_gates(
+    const uint8_t* spectrum,
+    size_t bin,
+    FreqHz f_center,
+    uint8_t noise_floor,
+    const GateOverlay& overlay,
+    GateVerdict& verdict
+) noexcept;
+
+/**
+ * @brief Frame shelf: the 25th percentile of the usable bins of ONE slice.
+ * @param spectrum 256-bin raw FFT power of ONE slice (read-only, not copied).
+ * @return p25 over [FFT_EDGE_SKIP_NARROW..FFT_DC_SPIKE_START) ∪
+ *         [FFT_DC_SPIKE_END..FFT_BIN_COUNT-FFT_EDGE_SKIP_NARROW), the same
+ *         region the detector's own shelf is taken from.
+ * @note Exact order statistic WITHOUT a scratch copy: the values are bytes,
+ *       so a binary search over the 0..255 value domain (≤8 iterations ×
+ *       228 reads ≈ 1.8 K compares) returns the same answer a quickselect
+ *       over a copied buffer would — at zero SRAM cost, which is the whole
+ *       point: the removed overlay's 256 B scratch must not come back in a
+ *       different guise.
+ * @note The caller applies ScanConfig::sweep_shelf_offset (the detector
+ *       applies the same offset to its own per-frame shelf).
+ * @note Stack: 0 bytes. Flash: ~80 bytes. No heap, no FP, no locks.
+ */
+[[nodiscard]] uint8_t compute_slice_shelf(const uint8_t* spectrum) noexcept;
+
+/**
+ * @brief Render gate-activity verdicts as a compact overlay on the spectrum.
+ * @param painter   UI painter.
+ * @param verdicts  Array of gate verdicts (from evaluate_candidate_gates).
+ * @param count     Number of valid verdicts (0..MAX_GATE_VERDICTS).
+ * @param x0,y0     TOP-LEFT of the CHART area — the plotting rectangle
+ *                  render_composite_* uses, i.e. already past the band header.
+ *                  Passing the band rect instead would offset every glyph by
+ *                  the header height.
+ * @param w,h       Chart width/height in pixels (h == the bars' chart_height,
+ *                  so the height mapping is byte-identical to theirs).
+ * @param f_min,f_max Linear frequency bounds of the chart.
+ * @param noise_floor Current shelf — markers are shifted by it exactly as the
+ *                  bars are, so they share one vertical scale.
+ * @param margin_gate Step-3 entry gate in units above the shelf (0 = off).
+ *                  Drawn as a dashed line on the bars' own scale, i.e. at
+ *                  height (margin_gate·h)>>8 above `noise_floor` — the exact
+ *                  altitude a peak must reach before Step 3 can accept it.
+ *                  Documented divergence: `noise_floor` is the display's
+ *                  15th-percentile floor while the detector's frame shelf is
+ *                  its p25 — same user offset, ±25th-vs-15th percentile.
+ * @note Stack: ~48 bytes (the label anchor scan keeps ~10 ints live).
+ *       Flash: ~550 bytes. No heap, no FP.
+ * @note Called through DroneDisplay::render_gate_overlay(), which
+ *       render_composite_full_band() / render_composite_partial_band() invoke
+ *       after the bars — the chart geometry (chart_start_x/y, chart_w/h,
+ *       band freq range, band shelf) comes straight from the renderer, so the
+ *       markers share the bars' column mapping and vertical scale exactly.
+ *       Every invocation repaints the whole marker set, so a column redrawn by
+ *       the incremental path gets its marker restored in the same call.
+ * @note `count` may be 0 (limits-only call): the two reference lines are
+ *       still drawn, only the marker loop is skipped.
+ * @param composite      The band's OWN bar series (the exact buffer the band
+ *                       renderer drew its columns from), or nullptr to anchor
+ *                       labels on the marker top alone.
+ * @param composite_size Number of valid columns in `composite`.
+ * @param smooth_radius  Radius of the white smoothing line. That line is the
+ *                       (2r+1)-column MAX envelope of the same bars, so it can
+ *                       stand ABOVE every bar top — a label anchored on the
+ *                       bars alone would land on it. The anchor scan below
+ *                       therefore widens by ±radius.
+ * @note LABEL CONTRACT: a rejecting step's single-char label is drawn for
+ *       EVERY placeable verdict, CLAMPED inside the chart (never dropped, never
+ *       drawn past an edge). It sits one row above the topmost pixel of
+ *       everything the glyph would cover — the marker, the bars under its
+ *       5-px footprint, and the white smoothing line over that footprint ± its
+ *       radius — i.e. above the detection peak and off the spectrum. The former
+ *       `bar_y >= y0 + 8` guard silently discarded labels whose marker top
+ *       came within 8 px of the chart top, and in DUAL-sweep mode the chart is
+ *       only 17 px tall (SPECTRUM_H 58 / 2 − WF_HEADER_H 10 − 2), so any
+ *       peak more than ~135 units above the shelf lost its letter — which is
+ *       why only the low-margin "W" (Min Width) rejections stayed visible.
+ */
+void render_gate_activity(
+    Painter& painter,
+    const GateVerdict* verdicts,
+    size_t count,
+    uint16_t x0,
+    uint16_t y0,
+    uint16_t w,
+    uint16_t h,
+    FreqHz f_min,
+    FreqHz f_max,
+    uint8_t noise_floor,
+    uint8_t margin_gate,
+    const uint8_t* composite,
+    size_t composite_size,
+    uint8_t smooth_radius
+) noexcept;
+
+} // namespace drone_analyzer
+
+#endif // GATE_ACTIVITY_HPP

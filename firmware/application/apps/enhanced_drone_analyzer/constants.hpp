@@ -555,21 +555,41 @@ constexpr uint32_t AUDIO_ALERT_SHORT_GAP_MS = 40;
 constexpr uint32_t AUDIO_ALERT_LONG_GAP_MS = 50;
 
 // ============================================================================
-// Memory Constants
+// Memory Constants — DOCUMENTATION ONLY (nothing in the tree reads them)
 // ============================================================================
+// HISTORICAL ESTIMATES: these numbers predate the sweep-mode rework and are
+// NOT enforced anywhere — a build can grow far past them and stay green.
+// The enforced RAM guards in this app are the static_asserts in
+// drone_scanner_ui.hpp (SWEEP_ARRAY_BUDGET_BYTES and the sizeof(SweepWindow)
+// budget), plus the runtime two-stage heap PROBE before nav_.push<
+// DroneSettingsView>() in drone_scanner_ui.cpp: chHeapAlloc() of the view
+// itself (one contiguous block — the exact allocation operator new makes),
+// then free-list + chCoreStatus() for the constructor's ~260 B of small
+// pieces (View::children_ plus one transient path string) while that block
+// is held. That peak used to be ~1,010 B, dominated by the two ui::Labels
+// caption vectors (752 B); StaticLabels (drone_settings.hpp) moved the 23
+// captions into Flash, which is what turned a ~1,010 B requirement into
+// ~260 B — on a heap where 960 B of headroom did not exist. NOT a bare
+// chHeapStatus() comparison:
+// chHeapStatus() sums free-list fragments only and ignores the core bump
+// region, so a size comparison against it both refused pushes the heap could
+// satisfy and admitted pushes that then died in operator new. And NOT one
+// chHeapAlloc(sizeof + slack) either: the constructor's pieces may come from
+// any fragment, so demanding them in the same block refused pushes that fit.
 
 /**
- * @brief Memory breakdown (simplified):
- * - Database entries: 96 × 12 = 1,152 bytes
- * - Tracked drones: 16 × 125 = 2,000 bytes (includes Mahalanobis stats)
- * - Display drones: 16 × 39 = 624 bytes
- * - Spectrum buffer: 256 bytes
- * - Signal timeline: 62 bytes
- * - RSSI detector: ~108 bytes (includes RSSIStatistics struct)
- * - Scanner thread stack: 2,048 bytes (BSS)
- * - Mini waterfalls: 5 × 450 = 2,250 bytes (reduced from 3,150)
- * - Other structures: ~200 bytes
- * - Total static RAM: ~8,550 bytes
+ * @brief Static RAM the app originally budgeted (bytes) — see note above.
+ * @note Two errors this comment used to carry, for the record:
+ *       1. it counted `sweep_[4]` as .bss — DroneScannerUI is HEAP allocated
+ *          (view_factory `new T`), so those bytes come out of the same arena
+ *          as every other view (.bss and heap share one arena: the linker
+ *          script sets __heap_base__ = _end, so each .bss byte shrinks the
+ *          heap 1:1 — that coupling is what made the envelope overlay's
+ *          2,176 B fatal for the Settings push);
+ *       2. it omitted the display-side per-column buffers entirely.
+ * @note RAM removed by the audit (must not come back — CI enforces the
+ *       symbols): s_env_scratch[256] + 4x240 B envelope persist/render
+ *       buffers = 2,176 B.
  */
 constexpr size_t STATIC_RAM_BUDGET_BYTES = 8550;
 
@@ -580,8 +600,8 @@ constexpr size_t STATIC_RAM_BUDGET_BYTES = 8550;
 constexpr size_t STACK_BUDGET_BYTES = 4096;
 
 /**
- * @brief Total memory budget (bytes)
- * @note Sum of static RAM and stack budgets
+ * @brief Total memory budget (bytes) = STATIC_RAM_BUDGET_BYTES + STACK_BUDGET_BYTES
+ * @note Documentation only — see STATIC_RAM_BUDGET_BYTES.
  */
 constexpr size_t TOTAL_MEMORY_BUDGET_BYTES = 12646;
 
@@ -682,6 +702,18 @@ constexpr uint32_t COLOR_TEXT = 0xFFFFFFFF;
  *       colored spectrum bars below the strip.
  */
 constexpr uint32_t COLOR_DET_WINDOW = 0xFFFF0000;
+
+/**
+ * @brief Step-3 entry-gate floor line (sweep spectrum, over the bars)
+ * @note MAGENTA — the hue that used to belong to the removed scanner-view
+ *       envelope line (that overlay was informationally empty: a max-hold of
+ *       the same signal the bars are max-held from). It now marks the one
+ *       number a user needs to read a red gate marker against: the margin
+ *       floor Step 3 applies before any other shape gate is consulted.
+ * @note Drawn dashed (2 px on / 2 px off) at (margin_gate * chart_h) >> 8
+ *       above the chart floor by render_gate_activity().
+ */
+constexpr uint32_t COLOR_GATE_FLOOR = 0xFFFF00FF;
 
 // ============================================================================
 // FFT Bin Layout Constants (HackRF baseband: 256-bin FFT)
@@ -1212,6 +1244,31 @@ constexpr uint8_t DEFAULT_SPECTRUM_MIN_WIDTH = 40;
  */
 constexpr uint8_t DEFAULT_SPECTRUM_MAX_WIDTH = 110;
 
+// ============================================================================
+// Spatial smoothing radius (envelope width) — detector + sweep-chart line
+// ============================================================================
+
+/**
+ * @brief Default smoothing radius: 1 → 3-tap window = byte-identical legacy
+ *        behaviour (compute_envelope_max3 spelling of compute_envelope_max_n).
+ * @note Flash: 0 (constexpr). SRAM: 0. One field in ScanConfig/SettingsStruct.
+ */
+constexpr uint8_t DEFAULT_SPECTRUM_SMOOTH_RADIUS = 1;
+
+/** @brief Minimum selectable radius (3-tap window = ±1 bin). */
+constexpr uint8_t SPECTRUM_SMOOTH_RADIUS_MIN = 1;
+
+/**
+ * @brief Maximum selectable radius (9-tap window = ±4 bins = ±312 kHz).
+ * @note Hard cap: each step above 1 inflates the measured crest width by
+ *       <= 2*r bins and fills notches < 2r+1 bins wide (see the NOTCH-ONLY
+ *       invariant in spectrum_envelope.hpp) — the range stays inside the
+ *       documented-safe envelope, and the display-side white line renders
+ *       the SAME radius in chart COLUMNS (Divergence (6), documented at
+ *       DroneDisplay::set_smooth_radius).
+ */
+constexpr uint8_t SPECTRUM_SMOOTH_RADIUS_MAX = 4;
+
 /**
  * @brief Default minimum peak sharpness ratio (50-250)
  * @note sharpness = (peak_margin * 100) / avg_margin
@@ -1297,6 +1354,28 @@ constexpr uint8_t DEFAULT_SPECTRUM_PEAK_RATIO = 0;
  *       the ridge scan) → 0 (explicit OFF, same behavior, zero cost).
  */
 constexpr uint8_t DEFAULT_SPECTRUM_VALLEY_DEPTH = 0;
+
+/**
+ * @brief Largest spectrum_valley_depth that can fire on a SMOOTH monotone
+ *        flank — the useful part of the 0..200 UI range.
+ * @details Step 4 stops the width walk at the first bin below
+ *          noise + peak_margin/3, so the FIRST flank bin Step 9 probes is
+ *          always < peak_margin/3. With data[] <= 255 and
+ *          peak_margin <= 255 - noise_floor, the maximum smooth-skirt flank
+ *          margin is floor((255 - 1) / 3) = 84 units. A threshold above this
+ *          can only fire on ELEVATED terrain inside the 6-bin probe window
+ *          (a plateau or a second lobe beyond a one-bin edge dip), never on a
+ *          smooth skirt — see DEFAULT_SPECTRUM_VALLEY_DEPTH's 3*(D+1) rule.
+ * @note SINGLE AUTHOR for the settings-preview scale
+ *       (spectrum_preview_widget.cpp normalizes 0..84 onto the pedestal and
+ *       marks > 84 as beyond smooth-flank reach). The scanner does not need
+ *       this constant at runtime; it compares against eased_valley_limit().
+ * @note 84 = (255 - 1) / 3. Do not raise without redoing the Step-4 walk
+ *       bound — the value is a proof, not a tuning knob.
+ */
+constexpr uint8_t SPECTRUM_VALLEY_SMOOTH_REACH = (255u - 1u) / 3u;  // 84
+static_assert(SPECTRUM_VALLEY_SMOOTH_REACH > 0,
+              "valley preview normalization divides by this constant");
 
 /**
  * @brief Default peak flatness threshold (0-100, percentage)

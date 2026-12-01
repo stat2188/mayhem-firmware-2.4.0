@@ -60,6 +60,7 @@ SettingsStruct::SettingsStruct() noexcept
     , shape_bypass_enabled(false)
     , robust_width_floor_enabled(true)
     , spectrum_envelope_enabled(true)
+    , spectrum_smooth_radius(DEFAULT_SPECTRUM_SMOOTH_RADIUS)
     , kurtosis_enabled(false)
     , kurtosis_min_x10(20)
     , adaptive_cfar_enabled(false)
@@ -458,6 +459,17 @@ static void parse_settings_line(
         // Envelope kill switch. MISSING KEY (old settings files) keeps the
         // in-struct default ON — the staircase fix stays active after an upgrade.
         s.spectrum_envelope_enabled = parse_bool();
+    } else if (key_matches("spectrum_smooth_radius")) {
+        // Envelope WIDTH knob (window = 2r+1). MISSING KEY (old settings
+        // files) keeps the in-struct default 1 = classic 3-tap after an
+        // upgrade. Clamped to the UI range (defence against hand-edited files;
+        // 0 would be a second meaning of "off", which spectrum_envelope_
+        // enabled already owns).
+        const uint64_t v = parse_int();
+        s.spectrum_smooth_radius = static_cast<uint8_t>(
+            (v < SPECTRUM_SMOOTH_RADIUS_MIN) ? SPECTRUM_SMOOTH_RADIUS_MIN
+            : (v > SPECTRUM_SMOOTH_RADIUS_MAX ? SPECTRUM_SMOOTH_RADIUS_MAX
+                                               : v));
 
     // --- Advanced detection (file-only opt-in, not in the settings UI) ---
     } else if (key_matches("kurtosis_enabled")) {
@@ -804,6 +816,10 @@ ErrorCode SettingsFileManager::save(
     // Spatial envelope (staircase fix, default ON — Env checkbox)
     wbool(file, "spectrum_envelope_enabled", s.spectrum_envelope_enabled);
 
+    // Spatial smoothing radius (1..4; default 1 = classic 3-tap window)
+    wl(file, "spectrum_smooth_radius",
+        static_cast<int64_t>(s.spectrum_smooth_radius));
+
     // Advanced detection (file-only opt-in, not in the settings UI)
     wbool(file, "kurtosis_enabled", s.kurtosis_enabled);
     wl(file, "kurtosis_min_x10", static_cast<int64_t>(s.kurtosis_min_x10));
@@ -863,6 +879,7 @@ void SettingsFileManager::apply_to_config(
 
     // Spatial envelope (staircase fix, default ON)
     config.spectrum_envelope_enabled = s.spectrum_envelope_enabled;
+    config.spectrum_smooth_radius = s.spectrum_smooth_radius;
 
     // Advanced detection
     config.kurtosis_enabled = s.kurtosis_enabled;
@@ -1039,6 +1056,7 @@ void SettingsFileManager::extract_from_config(
 
     // Spatial envelope (staircase fix, default ON)
     s.spectrum_envelope_enabled = config.spectrum_envelope_enabled;
+    s.spectrum_smooth_radius = config.spectrum_smooth_radius;
 
     // Advanced detection
     s.kurtosis_enabled = config.kurtosis_enabled;

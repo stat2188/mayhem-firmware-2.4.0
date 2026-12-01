@@ -187,12 +187,30 @@ private:
 
     /**
      * @brief Encapsulates all state for a single sweep window (Meyers: replace duplication with data)
-     * @note SRAM cost: ~300B per window (240 bytes composite + ~50 bytes metadata)
-     * @note Total for MAX_SWEEP_WINDOWS (4) windows: ~1,200B BSS
-     * @note Within 128KB SRAM budget but significant for resource-constrained system
+     * @note SRAM: composite 240 B + gate verdicts 65 B + 104 B metadata
+     *       = 408 B per window (sizeof) → 1,632 B for MAX_SWEEP_WINDOWS (4).
+     * @note Stored in `sweep_[]`, a member of this view — and the view itself is
+     *       heap-allocated (view_factory.hpp `new T`), so these bytes are heap,
+     *       NOT .bss. .bss and the heap share one arena (__heap_base__ = _end),
+     *       which is exactly why the composite_env removal (see below) buys the
+     *       Settings push its headroom.
+     * @see static_assert(SWEEP_ARRAY_BUDGET_BYTES <= ...) below — the enforced
+     *      guard against buffer growth here.
      */
     struct SweepWindow {
         uint8_t composite[COMPOSITE_SIZE]{};  // pixel buffer
+        // GATE ACTIVITY — this pass's top-K shape-chain verdicts (top-K by
+        // margin, deduplicated by chart column). Produced by
+        // DroneScannerUI::evaluate_gate_verdicts() on exactly the slices the
+        // detector is charged for, handed to DroneDisplay once per pass
+        // (push_gate_verdicts) and cleared by reset() at the next pass start.
+        // NOTE (RAM audit): the former `composite_env[COMPOSITE_SIZE]` here
+        // (960 B across the four windows) is GONE — see the note at the top
+        // of drone_scanner_ui.cpp.
+        // SRAM: GATE_VERDICTS_PER_WINDOW * sizeof(GateVerdict) + 1 = 65 B
+        // per window (260 B total), replacing a 960 B envelope buffer.
+        std::array<GateVerdict, GATE_VERDICTS_PER_WINDOW> gate_verdicts{};
+        uint8_t gate_verdict_count{0};
         FreqHz f_min{0};
         FreqHz f_max{0};
         FreqHz f_center{0};
@@ -368,6 +386,48 @@ private:
     void on_sweep_spectrum(const ChannelSpectrum& spectrum, bool display_only = false) noexcept;
     void retune_sweep_window(SweepWindow& win, const char* prefix = nullptr) noexcept;
     void update_sweep_pair_display() noexcept;
+
+    /**
+     * @brief GATE ACTIVITY producer — mirror the detector's in-frame chain
+     *        (Steps 3-11) for this slice's strongest local maxima.
+     * @param win        Window the slice belongs to (verdicts are stored here).
+     * @param bins       256-bin RAW FFT of the slice (the detector's own
+     *                   envelope smoothing is applied inside
+     *                   process_spectrum_sweep — that divergence is documented
+     *                   with evaluate_candidate_gates).
+     * @param slice_freq Slice center the frame was captured at (`fft_freq`).
+     * @pre   Called on the UI thread, on exactly the frames for which
+     *        spend_detector_look() returned true — same cadence, same budget
+     *        as process_spectrum_sweep().
+     * @note  Zero-overhead: shape detection OFF (or no candidate above the
+     *        frame shelf) ⇒ no chain runs at all.
+     * @note  Stack: ~60 B (rank arrays + one GateVerdict). No heap, no FP.
+     */
+    void evaluate_gate_verdicts(SweepWindow& win, const uint8_t* bins, FreqHz slice_freq) noexcept;
+
+    /**
+     * @brief Snapshot the shape-chain gate limits the detector is using.
+     * @return GateOverlay built from g_workspace_cfg + the scanner's
+     *         EFFECTIVE Step-3 margin (shape_gate_margin_try, raw-config
+     *         fallback on mutex contention). 0 in every field the snapshot
+     *         cannot determine = that gate is off, per GateOverlay contract.
+     * @note  Single source of truth for BOTH consumers: the verdict chain
+     *        (evaluate_gate_verdicts) and the renderer (set_gate_overlay →
+     *        the Step-3 floor line), so a limit can never be enforced by one
+     *        and drawn by the other with different numbers.
+     * @note  Cost: one mutex try-lock + 8 byte moves. Stack: ~8 B.
+     */
+    [[nodiscard]] GateOverlay build_gate_overlay() const noexcept;
+
+    /**
+     * @brief Push the displayed pair's accumulated gate verdicts to DroneDisplay.
+     * @note  Call at the pair-completion point, BEFORE reset() clears them.
+     *        set_gate_verdicts() repaints only on an actual change, so an
+     *        unchanged pass costs a memcmp.
+     * @note  Stack: 128 B (MAX_GATE_VERDICTS output array). No heap.
+     */
+    void push_gate_verdicts() noexcept;
+
     [[nodiscard]] uint8_t pair_first(uint8_t idx) const noexcept;
 
     /**
@@ -418,6 +478,31 @@ private:
     // handler_storage_ is explicitly sized to sizeof(HandlerStorage) — guaranteed safe.
     // Prevents DBLREG hard fault via placement new at runtime.
     static_assert(sizeof(HandlerStorage) <= 256, "HandlerStorage unexpectedly large (>256 bytes)");
+    // MEMORY BUDGET (RAM-audit guard). The per-window buffers are the largest
+    // contiguous RAM block in this view, and this view is heap-allocated
+    // (view_factory `new T`) while .bss and the heap share one arena
+    // (__heap_base__ = _end) — a buffer grown here is heap the Settings push
+    // cannot use. The removed envelope overlay spanned three locations
+    // totalling 2,176 B: s_env_scratch[256] (BSS), 4x240 B display
+    // persist/render (BSS) and composite_env[240] x 4 right here — this
+    // aggregate alone was 1,920 B of it — and it all came straight out of
+    // `new DroneSettingsView` (guru meditation "Out of Memory"). Fail the
+    // build instead of the Settings tab.
+    static constexpr size_t SWEEP_ARRAY_BUDGET_BYTES =
+        MAX_SWEEP_WINDOWS * (COMPOSITE_SIZE + GATE_VERDICTS_PER_WINDOW * sizeof(GateVerdict));
+    static_assert(SWEEP_ARRAY_BUDGET_BYTES <= 1408,
+        "SweepWindow buffers exceed the 1408 B budget — reclaim heap headroom or justify the raise");
+    // Whole-struct guard: buffers AND per-window scalars together. The budget
+    // above only counts the two intentional arrays, so a future per-frame
+    // scratch (the classic regression here: a 240-256 B envelope/lookaside
+    // buffer inside SweepWindow) would sail past it. sizeof(SweepWindow) today
+    // is 408 B (240 composite + 64 verdicts + 104 metadata — eight u64 FreqHz
+    // fields drive the alignment); the
+    // 256 B of metadata headroom below is enough for real fields and small
+    // enough that re-adding one scratch buffer fails the build.
+    static_assert(sizeof(SweepWindow) <=
+            COMPOSITE_SIZE + GATE_VERDICTS_PER_WINDOW * sizeof(GateVerdict) + 256,
+        "SweepWindow grew >256 B of metadata — likely a scratch buffer crept back in");
     // Coupling pin: the drain cap and the retune-budget clamp are derived from
     // SWEEP_CHANNEL_FIFO_DEPTH in constants.hpp — if the M0 FIFO ever changes
     // size (fifo_k), fail the build here instead of silently under-dropping

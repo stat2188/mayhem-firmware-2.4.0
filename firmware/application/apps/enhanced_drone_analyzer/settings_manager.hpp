@@ -115,6 +115,15 @@ struct SettingsStruct {
     // files lack the key and load the default (ON).
     bool spectrum_envelope_enabled{true};
 
+    // Spatial smoothing radius (window = 2·r+1) — mirrors
+    // ScanConfig::spectrum_smooth_radius. Consumed by the detector (±r FFT
+    // BINS) AND by the sweep chart's white smoothing line (±r CHART COLUMNS —
+    // granularity divergence documented at DroneDisplay::set_smooth_radius).
+    // UI: "Smt:" NumberField, row 9 of the shape block. Old settings files
+    // lack the key → default 1 (classic 3-tap) after upgrade. Flash: 0 (struct
+    // field), persistence additive (no SETTINGS_FILE_VERSION bump needed).
+    uint8_t spectrum_smooth_radius{DEFAULT_SPECTRUM_SMOOTH_RADIUS};
+
     // Advanced detection — persisted for round-trip but NOT exposed in the
     // settings UI (file-only opt-in; defaults preserve previous behavior)
     bool kurtosis_enabled{false};        // Shape-filter step 12 (default OFF)

@@ -274,7 +274,7 @@ Key Structures:
     uint32_t display_color                // 4B (RGBA)
     MovementTrend trend                   // 1B
 
-  ScanConfig (~367 bytes):
+  ScanConfig (~369 bytes):
     (-1B SRAM: uint32 sweep_det_win_start/end_mhz[4][5] = 160B
      replaces FreqHz sweep_exceptions[4][5] + radius = 161B; a FreqRangeHz
      (2×u64) array would be 320B and break the 512B static_assert)
@@ -289,6 +289,8 @@ Key Structures:
     uint32 sweep_det_win_start/end_mhz[4][5]  // detection windows (From/To, MHz mirror)
     bool dwell_enabled, confirm_count_enabled, noise_blacklist_enabled
     bool spectrum_detection_enabled, median_enabled
+    bool spectrum_envelope_enabled     // spatial envelope kill switch (Env)
+    uint8_t spectrum_smooth_radius     // envelope width, 2r+1 taps (Smt:), 1..4
     uint8_t spectrum_margin/min_width/max_width/sharpness/ratio/valley/flatness/symmetry
     bool mahalanobis_enabled
     uint8_t mahalanobis_threshold_x10
@@ -306,7 +308,7 @@ Key Structures:
     bool kurtosis_enabled, adaptive_cfar_enabled
     uint8_t rssi_decrease_cycles, freq_match_radius_mhz
 
-  SettingsStruct (~360 bytes):
+  SettingsStruct (~362 bytes):
     Mirrors ScanConfig fields + display-only settings (spectrum_visible, etc.)
     + SD card persistence metadata
 
@@ -972,6 +974,15 @@ below matches the scanner.cpp comments 1:1 (DB executes 13→15, sweep
       (the old margin/4 was inert for margin >= 15 — audit D-1 fix). Flat-top
       (0 extra runs) and ripple-top (2+ runs) never skip; SPLIT emissions
       (null below the bar) are invisible to the scan — their flank IS the null.
+    -> Settings preview (spectrum_preview_widget.cpp): VLY is drawn as a
+      YELLOW dashed threshold line at the tolerated flank level plus a red
+      edge bar (green 1-px stub = VLY 0 / OFF), with a "V" label. The
+      pedestal height is NOT linear over 0..200 — it normalizes the provable
+      smooth-flank band 0..SPECTRUM_VALLEY_SMOOTH_REACH (= (255-1)/3 = 84,
+      constants.hpp) onto peak_h/3 and saturates above it, so every encoder
+      step is visible and the tail honestly reads "beyond smooth-flank
+      reach". Where that line lands on the orange Mar line it switches to a
+      phase-shifted dash so neither threshold masks the other.
 
   Step 10: Flatness
     flatness_pct = (high_power_bins * 100) / signal_width
@@ -1408,10 +1419,19 @@ AutoGainControl (auto_gain_control.hpp):
 ================================================================================
 
 BSS Allocation:
-  Static RAM Budget: 8,550 bytes
+  Static RAM Budget: 8,550 bytes (HISTORICAL estimate — see constants.hpp,
+                      the enforced limits are the static_asserts in
+                      drone_scanner_ui.hpp, not these numbers)
   Stack Budget: 4,096 bytes (UI thread)
   Scanner Thread: 2,048 bytes
   Total: ~12,646 bytes
+
+  IMPORTANT — two arenas, one physical block:
+  .bss and the heap are the SAME memory. The linker script sets
+  __heap_base__ = _end (LPC43xx_M4.ld), so every byte added to .bss shrinks
+  the heap 1:1. DroneScannerUI / DroneSettingsView are HEAP allocated
+  (view_factory `new T`), so "BSS growth" and "Settings screen no longer
+  fits" are the same bug with two names.
 
 Key BSS Structures:
   s_hardware          — HardwareController
@@ -1419,14 +1439,42 @@ Key BSS Structures:
   s_scanner           — DroneScanner (tracked_drones_[25], incl. envelope_buf_[256],
                        cfar_hist_buf_[256])
   s_scanner_thread    — ScannerThread (wa_[2048])
-  g_workspace_cfg     — ScanConfig (368 bytes)
+  g_workspace_cfg     — ScanConfig (370 bytes)
   g_workspace_settings — SettingsStruct (360 bytes)
-  spectrum_buffer_    — ChannelSpectrum (256 bytes)
-  sweep_[4]           — SweepWindow array (~1,200 bytes)
+  s_dd                — DroneDisplay file-scope display buffers: spectrum_sort
+                       [256] + 6 x 240 B (composite/sweep2 persist + sort +
+                       on-screen shadows) = 1,696 B. The 4 x 240 B scanner-view
+                       envelope buffers that used to live here were REMOVED by
+                       the RAM audit.
   auto_gain_control_  — AutoGainControl (~16 bytes)
+
+Key HEAP Structures (members of the heap-allocated DroneScannerUI):
+  spectrum_buffer_    — ChannelSpectrum (256 bytes)
+  sweep_[4]           — SweepWindow array (~1,632 bytes: 408 B per window —
+                       240 B composite + 64 B gate verdicts + 104 B metadata,
+                       sizeof; it used to be ~2,272 B with the removed
+                       composite_env[240] x 4)
+  gate_verdicts_      — DroneDisplay marker set (8 x 16 B = 128 bytes)
+  drone_display_      — DroneDisplay (widgets + layout state)
+
   (refresh_drones_ TrackedDrone scratch REMOVED — drone list snapshot now
    built directly as compact DisplayDroneEntry[12] via
    DroneScanner::get_display_entries(), ~1.9 KB heap returned)
+
+RAM AUDIT (regression protection):
+  Removed: s_env_scratch[256] (BSS) + 4 x 240 B envelope persist/render
+  buffers (s_dd, BSS) + composite_env[240] x 4 (heap) = 2,176 B, plus a
+  second full SweepProcessor::process_frame() pass per slice and the
+  per-column envelope diff. That overlay was informationally empty: a
+  max-hold of the same signal the bars are max-held from (env[i] >= bar[i]).
+  Replaced by real gate verdicts (evaluate_gate_verdicts ->
+  render_gate_overlay), which cost 4 x 65 B per window + 128 B in the
+  display and ZERO scratch (the frame shelf is an exact p25 computed in the
+  value domain, no buffer copy).
+  Guards: static_assert(SWEEP_ARRAY_BUDGET_BYTES <= 1408),
+  static_assert(sizeof(SweepWindow) <= 240 + 64 + 256), a chHeapStatus()
+  headroom check before pushing DroneSettingsView, and the CI RAM sentinels
+  in .github/workflows/enhanced_drone_analyzer.yml (binary_size_check).
 
 Stack-Heavy Functions (monitored):
   CFARDetector::find_peaks()   — ~104 bytes (FrameState ~72 + candidates[16]);
@@ -1438,6 +1486,8 @@ Stack-Heavy Functions (monitored):
   absorb_from()                — ~128 bytes (merged[12])
   refresh_ui()                 — snapshot via get_display_entries() (no scratch array)
   DroneSettingsView ctor       — ~480B (all widgets in class)
+  push_gate_verdicts()         — 128 B (MAX_GATE_VERDICTS output array)
+  evaluate_gate_verdicts()     — ~60 B (top-K rank arrays + one GateVerdict)
 
 ================================================================================
 19. ERROR HANDLING STRATEGY

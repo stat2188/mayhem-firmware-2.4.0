@@ -2269,6 +2269,15 @@ ErrorCode DroneScanner::validate_config_internal(const ScanConfig& config) const
     if (config.spectrum_min_width < 1 || config.spectrum_max_width < 2) {
         return ErrorCode::INVALID_PARAMETER;
     }
+    // Spatial smoothing radius: validate ONCE here so every consumer (the two
+    // envelope call sites, the settings push) reads it without re-clamping.
+    // 0 would mean "no smoothing" — that is exactly what
+    // spectrum_envelope_enabled (OFF) expresses, so 0 is rejected here rather
+    // than given a second meaning.
+    if (config.spectrum_smooth_radius < SPECTRUM_SMOOTH_RADIUS_MIN ||
+        config.spectrum_smooth_radius > SPECTRUM_SMOOTH_RADIUS_MAX) {
+        return ErrorCode::INVALID_PARAMETER;
+    }
     // AUDIT C2/a: margin 0 = "no margin filtering" is a legitimate knob
     // (UI no longer shows 0 but files can). Keep accepting it — Step 3
     // treats margin 0 as disabled and the sensitive-mode floor (1) still
@@ -2634,7 +2643,8 @@ bool DroneScanner::analyze_spectrum_shape_multi(
     // Stack: ~8 bytes (pointer). SRAM: envelope_buf_ = 256 B (class member).
     if (config_.spectrum_envelope_enabled) {
         compute_envelope_frame(spectrum.db.data(), envelope_buf_,
-                               FFT_EDGE_SKIP, FFT_DC_SPIKE_START, FFT_DC_SPIKE_END);
+                               FFT_EDGE_SKIP, FFT_DC_SPIKE_START, FFT_DC_SPIKE_END,
+                               config_.spectrum_smooth_radius);
     }
     const uint8_t* shape_data = config_.spectrum_envelope_enabled
         ? static_cast<const uint8_t*>(envelope_buf_)
@@ -5095,7 +5105,8 @@ void DroneScanner::process_spectrum_sweep(
     if (config_.spectrum_envelope_enabled) {
         compute_envelope_frame(spectrum.db.data(), envelope_buf_,
                                FFT_EDGE_SKIP_NARROW,
-                               FFT_DC_SPIKE_START, FFT_DC_SPIKE_END);
+                               FFT_DC_SPIKE_START, FFT_DC_SPIKE_END,
+                               config_.spectrum_smooth_radius);
     }
     const uint8_t* shape_data = config_.spectrum_envelope_enabled
         ? static_cast<const uint8_t*>(envelope_buf_)

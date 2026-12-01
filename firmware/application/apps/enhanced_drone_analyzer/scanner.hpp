@@ -96,6 +96,13 @@ struct ScanConfig {
     // When OFF: crest collection + apply_shape_filters read the RAW bins
     //   byte-for-byte — the legacy path. Field kill switch: uncheck to A/B.
     bool spectrum_envelope_enabled{true};    // Default ON — spatial smoothing
+    // SPATIAL ENVELOPE RADIUS: window = 2·r+1 FFT BINS each side (r=1 → the
+    //   classic 3-tap, byte-identical to the legacy compute_envelope_max3).
+    //   Validated to [SPECTRUM_SMOOTH_RADIUS_MIN, SPECTRUM_SMOOTH_RADIUS_MAX]
+    //   by DroneScanner::set_config(). The SAME number drives the sweep
+    //   chart's white smoothing line in CHART-COLUMN units — the granularity
+    //   divergence is documented at DroneDisplay::set_smooth_radius.
+    uint8_t spectrum_smooth_radius{DEFAULT_SPECTRUM_SMOOTH_RADIUS};
     uint8_t spectrum_margin{DEFAULT_SPECTRUM_MARGIN};            // Peak margin above noise (5 ≈ 1 dB; CFAR + post-filters do FP rejection)
     uint8_t spectrum_min_width{DEFAULT_SPECTRUM_MIN_WIDTH};      // Min signal width in bins (rejects narrow noise spikes)
     uint8_t spectrum_max_width{DEFAULT_SPECTRUM_MAX_WIDTH};            // Max signal width (reject flat U/I shapes)

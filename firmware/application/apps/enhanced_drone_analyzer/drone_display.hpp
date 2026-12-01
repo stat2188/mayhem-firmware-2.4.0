@@ -4,11 +4,13 @@
 #include <cstdint>
 #include <cstddef>
 #include <array>
+#include <cstring>
 #include <string_view>
 #include "ui_widget.hpp"
 #include "ui_font_fixed_5x8.hpp"
 #include "drone_types.hpp"
 #include "constants.hpp"
+#include "gate_activity.hpp"
 #include "mini_waterfall.hpp"
 
 namespace drone_analyzer {
@@ -207,6 +209,7 @@ public:
 
     void set_composite_mode(bool enabled) noexcept { composite_mode_ = enabled; dirty_flags_ = DIRTY_ALL; set_dirty(); }
     void set_composite_data(const uint8_t* data, size_t size) noexcept;
+
     void set_sweep_range(FreqHz start, FreqHz end) noexcept {
         sweep_freq_start_ = start;
         sweep_freq_end_ = end;
@@ -302,6 +305,157 @@ public:
         shelf_offset_ = offset;
         dirty_flags_ |= DIRTY_SPEC_DATA;
         set_dirty();
+    }
+
+    /** @brief Set gate verdicts from the detection shape chain.
+     *  @param verdicts Array of GateVerdict (top-K candidates from evaluate_candidate_gates),
+     *                  or nullptr to clear.
+     *  @param count Number of valid verdicts (0..MAX_GATE_VERDICTS).
+     *  @note WIRED: DroneScannerUI::push_gate_verdicts() calls this once per
+     *        sweep pass, after evaluate_gate_verdicts() accumulated the pass's
+     *        verdicts (see drone_scanner_ui.cpp).
+     *  @note Raises DIRTY_SPEC (FULL band repaint), not DIRTY_SPEC_DATA: the
+     *        markers are glyphs overlaid on the bars, and the incremental
+     *        path has no marker shadow to diff against — a full repaint is
+     *        what guarantees the old marker set is erased. Called at most once
+     *        per pass, so the cost is one full spectrum repaint per pass.
+     *  @note CHANGE-DETECTED: an identical push (the common case — same
+     *        verdicts re-emitted) costs at most MAX_GATE_VERDICTS field
+     *        comparisons and no repaint; clearing an already-empty set is a
+     *        no-op. The nullptr branch still repaints when something WAS
+     *        stored (otherwise stale markers would persist).
+     *  Stack: ~16 bytes. SRAM: 0 (copies into member array). No heap.
+     */
+    void set_gate_verdicts(const GateVerdict* verdicts, size_t count) noexcept {
+        // nullptr means "clear" regardless of what the caller passed as count
+        // — never dereference a null array with a non-zero count.
+        const size_t n = (verdicts == nullptr)
+            ? 0u
+            : ((count > MAX_GATE_VERDICTS) ? MAX_GATE_VERDICTS : count);
+        if (n == gate_verdict_count_) {
+            bool same = true;
+            for (size_t i = 0; i < n; ++i) {
+                if (!(gate_verdicts_[i] == verdicts[i])) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return;  // no change (also covers clear-on-already-empty)
+        }
+        for (size_t i = 0; i < n; ++i) gate_verdicts_[i] = verdicts[i];
+        gate_verdict_count_ = n;
+        invalidate_bands_full_repaint();
+    }
+
+    /** @brief Set gate overlay limits for spectrum visualization.
+     *  @param overlay Gate limits (margin_gate, maxw_limit, valley_limit, etc.).
+     *  @note Called from DroneScannerUI at each sweep-pass boundary (the same
+     *        cadence as set_gate_verdicts). Change-detected: an identical
+     *        push is a byte compare, no repaint churn.
+     *  Stack: ~0 bytes. SRAM: sizeof(GateOverlay). No heap.
+     */
+    void set_gate_overlay(const GateOverlay& overlay) noexcept {
+        if (std::memcmp(&gate_overlay_, &overlay, sizeof(overlay)) == 0) return;
+        gate_overlay_ = overlay;
+        invalidate_bands_full_repaint();
+    }
+
+    /** @brief Set the smoothing-line radius for BOTH sweep bands.
+     *  @param radius In CHART COLUMNS (window 2r+1); 0 = raw vertex connector
+     *         (the pre-feature white line, byte-for-byte).
+     *  @note Divergence (6): the detector applies the same NUMBER in FFT BINS
+     *       (78.125 kHz each; ScanConfig::spectrum_smooth_radius) while the
+     *       chart renders whole COLUMNS (range/240 ≈ 1.25-2.5 MHz on the
+     *       shipped 300-600 MHz windows = 16-32 bins/column). A bin-scale
+     *       envelope is sub-pixel at that zoom, so the line draws the SAME
+     *       max-envelope operator at display granularity: line >= the exact
+     *       bin-domain mirror (it never UNDERSTATES the smoothing), but it is
+     *       an upper-bound rendering, not a pixel-exact projection. The
+     *       detector's own invariants (SEGMENT-LOCAL DC gap, monotone raising)
+     *       are untouched.
+     *  @note CHANGE-DETECTED: a real change calls invalidate_bands_full_repaint()
+     *       — the bar shadows do NOT depend on the radius, so without this the
+     *       incremental path would repaint nothing and keep a stale line.
+     *  Stack: 0 B. SRAM: 1 B member. No heap, no FP.
+     */
+    void set_smooth_radius(uint8_t radius) noexcept {
+        if (radius > SPECTRUM_SMOOTH_RADIUS_MAX) radius = SPECTRUM_SMOOTH_RADIUS_MAX;
+        if (radius == smooth_radius_) return;
+        smooth_radius_ = radius;
+        invalidate_bands_full_repaint();
+    }
+
+    /** @brief Raise a FULL band repaint (invalidate the incremental shadows).
+     *  @note Shared by three producers of non-shadowed overlay state: gate
+     *        verdicts/limits (glyphs have no shadow) and the smoothing-line
+     *        radius (the line = f(radius) while the bar shadows are not).
+     *  @note DIRTY_SPEC ALONE IS NOT ENOUGH in single-band mode: paint() feeds
+     *        the incremental renderer there, and that renderer only escalates
+     *        to render_composite_full_band() when a band shadow is invalid
+     *        (layout/floor/title snapshots). Markers/lines have no shadow of
+     *        their own, so the ONLY way to erase the previous set is the full
+     *        path's chart clear — invalidating both band shadows forces it,
+     *        exactly like set_detection_windows() does for the title strip.
+     *  @note Pair with DIRTY_SPEC so paint() classifies the update as a full
+     *        spectrum update and render_dual_composite() takes its full branch.
+     */
+    void invalidate_bands_full_repaint() noexcept {
+        band1_.shadow_valid = false;
+        band2_.shadow_valid = false;
+        dirty_flags_ |= DIRTY_SPEC;
+        set_dirty();
+    }
+
+    /** @brief Render gate-activity overlay on the spectrum chart.
+     *  @param painter UI painter.
+     *  @param x0,y0 Origin of the spectrum chart area.
+     *  @param w,h Chart width/height in pixels.
+     *  @param f_min,f_max Frequency bounds of the chart.
+     *  @param noise_floor Current noise floor (for floor line).
+     *  @param composite This band's OWN bar series (the buffer the band
+     *        renderer drew its columns from) — used to anchor each reject
+     *        label above the drawn peak. May be nullptr (label then anchors
+     *        on the marker top alone).
+     *  @param composite_size Valid columns in `composite`.
+     *  @note The member `smooth_radius_` is forwarded as well: the white
+     *        smoothing line is a (2r+1)-column max envelope of `composite`,
+     *        so a label must clear that line too, not just the bars.
+     *  @note WIRED: called by render_composite_full_band() and
+     *        render_composite_partial_band() as their LAST draw step (after
+     *        bars and the scan-head marker), with the chart's own geometry, so
+     *        a marker column and a bar column are the same pixel column.
+     *        Every invocation repaints the whole marker set — that is what
+     *        keeps markers alive under the incremental column redraws.
+     *  @note Draws THREE things: the shelf floor line (always), the Step-3
+     *        margin-gate line from gate_overlay_.margin_gate (when != 0), and
+     *        the verdict markers (when count != 0) — so a pass with zero
+     *        verdicts still shows the user what the gate was.
+     *  @note Reject labels are CLAMPED into the chart and never skipped — see
+     *        the LABEL CONTRACT on render_gate_activity().
+     *  Stack: ~32 bytes (delegates to render_gate_activity). No heap.
+     */
+    void render_gate_overlay(
+        Painter& painter,
+        uint16_t x0, uint16_t y0,
+        uint16_t w, uint16_t h,
+        FreqHz f_min, FreqHz f_max,
+        uint8_t noise_floor,
+        const uint8_t* composite,
+        size_t composite_size
+    ) noexcept {
+        if (gate_verdict_count_ == 0 && gate_overlay_.margin_gate == 0) return;
+        render_gate_activity(
+            painter,
+            gate_verdicts_.data(),
+            gate_verdict_count_,
+            x0, y0, w, h,
+            f_min, f_max,
+            noise_floor,
+            gate_overlay_.margin_gate,
+            composite,
+            composite_size,
+            smooth_radius_
+        );
     }
 
     /**
@@ -493,6 +647,16 @@ private:
     // Spectrum data buffer (static storage for stack optimization)
     std::array<uint8_t, SPECTRUM_BUFFER_SIZE> spectrum_buffer_;
 
+    // Gate verdicts for spectrum visualization (from DroneScanner shape chain).
+    // SRAM: MAX_GATE_VERDICTS × 16 B = 128 B BSS (GateVerdict = 8 + uint64
+    // freq). No heap.
+    std::array<GateVerdict, MAX_GATE_VERDICTS> gate_verdicts_{};
+    size_t gate_verdict_count_{0};
+
+    // Gate overlay limits (what the detection chain evaluates against).
+    // Stored per-band so sweep/DB can show different gates.
+    GateOverlay gate_overlay_{};
+
     // Per-window sweep waterfalls (one independent history per sweep window).
     // Each MiniWaterfall stores 15 rows × 30 bytes = 450 bytes.
     // Total: 4 × 450 = 1,800 bytes BSS.
@@ -549,6 +713,11 @@ private:
     // Normal mode: 0 (show all). Sweep mode: SWEEP_DISPLAY_NOISE_MARGIN (8).
     uint8_t min_color_power_{0};
 
+    // White smoothing-line radius in CHART COLUMNS (0 = raw vertex line).
+    // Pushed change-detected per sweep pass from
+    // DroneScannerUI::update_sweep_pair_display(); 1 B of the heap view.
+    uint8_t smooth_radius_{0};
+
     // Spectrum shape filter params (from Settings: margin, min_width, max_width)
     // Used only for syncing from config when user changes settings via set_spectrum_shape_params()
     uint8_t spectrum_shape_margin_{0};
@@ -570,6 +739,8 @@ private:
 
     // composite_persist_buf_, composite_sort_buf_ moved to file-scope static
     // (drone_display.cpp) — saves 480 bytes of heap per DroneDisplay instance.
+    // NOTE (RAM audit): the band-1 scanner-view envelope overlay members
+    // (composite_env_ pointer + EMA latch) are GONE with that overlay.
     bool composite_persist_initialized_{false};
 
     // Auto-computed noise floor for composite display noise floor subtraction.
@@ -593,13 +764,16 @@ private:
     // sweep2_persist_buf_, sweep2_sort_buf_ moved to file-scope static
     // (drone_display.cpp) — saves 480 bytes of heap per DroneDisplay instance.
     bool sweep2_persist_initialized_{false};
+    // NOTE (RAM audit): band-2 twin of the removed overlay members.
     uint8_t sweep2_noise_floor_{0};
     bool sweep2_noise_floor_valid_{false};
 
     /**
-     * @brief Envelope state for connecting bar tops with a white trace.
+     * @brief Envelope state for connecting the WHITE SMOOTHING-LINE trace
+     *        points (line_y) across columns.
      * @note Used by render_composite_full_band(); the partial-band path
-     *       mirrors the same draw order inline.
+     *       replays the same state machine inline (over EVERY column, so the
+     *       connector at a redrawn column has a valid predecessor).
      * @note Stack: ~6 bytes when embedded in caller.
      */
     struct EnvelopeState {
@@ -610,15 +784,23 @@ private:
     };
 
     /**
-     * @brief Draw a single bar column and update the envelope trace.
-     * @note Envelope only draws on above-threshold bars, eliminating the
-     *       sub-threshold white dot line bug that existed in render_composite().
+     * @brief Draw one bar column, then the white smoothing line AT THIS
+     *        column (the line is drawn directly over the raw bar).
+     * @note The bar keeps its own threshold-gated colour; the line is drawn
+     *       only where line_power >= threshold (a SUPERSET of bar-active at
+     *       any radius, since line = max(window) >= bar), eliminating the
+     *       sub-threshold white dot line bug of the original render_composite().
      * @param x Screen X coordinate
-     * @param y Bar top Y coordinate (chart_start_y + chart_height - bar_height)
-     * @param bar_height Bar height in pixels
+     * @param y Bar top Y (chart_start_y + chart_height - bar_height)
+     * @param bar_height Bar height in pixels (>= 1)
      * @param color Bar color (RGB), or COLOR_BACKGROUND if below threshold
-     * @param state Envelope state (updated in-place)
-     * @note Stack: ~0 bytes (all state in EnvelopeState ref). Flash: ~200 bytes.
+     * @param line_y Y of the smoothed trace point (line power mapped with the
+     *        SAME floor/scale formula as the bar)
+     * @param line_active line_power >= display threshold
+     * @param state EnvelopeState of the LINE series (replayed every column)
+     * @note Radius 0 ⇒ line_y == y and line_active ⇔ color != BACKGROUND ⇒
+     *       byte-identical rendering to the pre-feature connector.
+     * @note Stack: ~16 bytes. Flash: ~200 bytes. No heap, no FP.
      */
     void draw_bar_with_envelope(
         Painter& painter,
@@ -626,6 +808,8 @@ private:
         uint16_t y,
         uint16_t bar_height,
         uint32_t color,
+        uint16_t line_y,
+        bool line_active,
         EnvelopeState& state
     ) noexcept;
 
@@ -642,6 +826,11 @@ private:
         constexpr BandRenderCtx() noexcept = default;
         constexpr explicit BandRenderCtx(uint8_t idx) noexcept : band_idx_(idx) {}
         uint8_t* shadow{nullptr};      // [COMPOSITE_SIZE] rendered values on screen
+        // NOTE (RAM audit): `env_shadow` (second incremental-diff series for
+        // the scanner-view envelope line) is gone with that overlay — the
+        // diff is back to a single series. Gate markers need no shadow: they
+        // are repainted in full by render_gate_overlay() at the end of every
+        // band render.
         int16_t marker_on_screen{-1};  // marker column currently visible
         bool shadow_valid{false};      // false until first full render
         uint8_t last_noise_floor{0};
@@ -662,8 +851,9 @@ private:
 
     /**
      * @brief Full composite render of one band (clear + title + all columns).
-     * @note Rebuilds band.shadow to match the screen exactly.
-     * @note Stack: ~48 B (title buffer + envelope state). Flash: ~400 B.
+     * @note Rebuilds band.shadow to match the screen, then paints the gate
+     *       markers LAST (render_gate_overlay) so no bar can overdraw them.
+     * @note Stack: ~48 B (title buffer + one envelope state). Flash: ~500 B.
      */
     void render_composite_full_band(
         Painter& painter, BandRenderCtx& band,
@@ -683,13 +873,17 @@ private:
      * @note The white envelope connector for transition (i-1 → i) is drawn
      *       AT COLUMN i spanning [min(top[i-1],top[i]), max(...)] — a
      *       cross-column dependency. The incremental diff therefore expands
-     *       each changed column to its right neighbour
-     *       (redraw(i) ⟺ Δp[i] ∨ Δp[i-1], tracked via loop state): a
+     *       each changed column to its right neighbour:
+     *           redraw(i) ⟺ (Δp[i] ∨ Δp[i-1])
+     *       tracked via one loop-state boolean (zero extra memory). A
      *       top[i-1]-only change moves connector pixels AT COLUMN i, which a
-     *       naive per-column value diff would miss (the historical stale
-     *       envelope-line defect). Envelope state is replayed over every
-     *       column, so redrawn columns are pixel-identical to a full repaint.
-     * @note Stack: ~14 B (envelope state + loop scalars). Flash: ~550 B.
+     *       naive per-column value diff would miss. The state is replayed
+     *       over every column, so redrawn columns are pixel-identical to a
+     *       full repaint.
+     * @note Ends with render_gate_overlay(): the loop above may clear columns
+     *       carrying markers, and this call repaints the whole marker set —
+     *       so the incremental path never erodes the overlay.
+     * @note Stack: ~16 B (envelope state + loop scalars). Flash: ~700 B.
      *       Typical data frame: 1-60 thin column redraws (vs the former
      *       full clear + 240-column repaint that caused visible flicker).
      */

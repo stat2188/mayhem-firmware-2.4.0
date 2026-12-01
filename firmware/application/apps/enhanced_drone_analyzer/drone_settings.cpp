@@ -137,46 +137,91 @@ void CfarModeSelector::paint(ui::Painter& painter) {
 }
 
 // ============================================================================
+// StaticLabels — Flash-backed captions (see drone_settings.hpp)
+// ============================================================================
+
+void StaticLabels::paint(ui::Painter& painter) {
+    // Byte-for-byte the ui::Labels::paint() loop (ui_widget.cpp:426): the
+    // captions are positioned from screen_pos() because this widget's own
+    // rect stays empty, exactly like ui::Labels.
+    const ui::Point origin = screen_pos();
+    for (size_t i = 0; i < count_; ++i) {
+        const Entry& entry = entries_[i];
+        painter.draw_string(
+            entry.pos + origin,
+            style().font,
+            entry.color,
+            style().background,
+            entry.text);
+    }
+}
+
+void StaticLabels::getAccessibilityText(std::string& result) {
+    result = "";
+    for (size_t i = 0; i < count_; ++i) {
+        result += entries_[i].text;
+        result += ", ";
+    }
+}
+
+void StaticLabels::getWidgetName(std::string& result) {
+    result = "StaticLabels";
+}
+
+// Caption tables, constexpr so they land in .rodata (Flash) and cost zero
+// RAM — see the StaticLabels doc. UI_POS_X/UI_POS_Y are constant
+// expressions ((int)(n * 8) / (int)(n * 16)), so a non-constant entry here
+// fails the build instead of silently growing a .bss initializer.
+constexpr StaticLabels::Entry SETTINGS_LABELS[] = {
+    // Row 2 — scan interval / volume
+    {{UI_POS_X(0), UI_POS_Y(2)}, "Int(ms):", Color::white()},
+    {{UI_POS_X(13), UI_POS_Y(2)}, "Vol:", Color::white()},
+    // Row 3 — rssi sensitivity / decrease cycles
+    {{UI_POS_X(0), UI_POS_Y(3)}, "Sens:", Color::white()},
+    {{UI_POS_X(13), UI_POS_Y(3)}, "Cyc:", Color::white()},
+    // Row 8 — frequency match radius
+    {{UI_POS_X(0), UI_POS_Y(8)}, "Mrg:", Color::white()},
+    // Row 15 — miss tolerance
+    {{UI_POS_X(11), UI_POS_Y(15)}, "Miss:", Color::white()},
+    // Row 17 — threat ladder thresholds
+    {{UI_POS_X(0), UI_POS_Y(17)}, "Lo:", Color::white()},
+    {{UI_POS_X(8), UI_POS_Y(17)}, "Md:", Color::white()},
+    {{UI_POS_X(16), UI_POS_Y(17)}, "Hi:", Color::white()},
+    {{UI_POS_X(23), UI_POS_Y(17)}, "Cr:", Color::white()},
+};
+
+constexpr StaticLabels::Entry SETTINGS_SHAPE_LABELS[] = {
+    // Row 0 — CFAR block
+    {{UI_POS_X(0), UI_POS_Y(0)}, "CFAR:", Color::white()},
+    {{UI_POS_X(12), UI_POS_Y(0)}, "Ref:", Color::white()},
+    {{UI_POS_X(18), UI_POS_Y(0)}, "Grd:", Color::white()},
+    {{UI_POS_X(23), UI_POS_Y(0)}, "Thr:", Color::white()},
+    // Row 5 — shape filter: width / ratio / margin
+    {{UI_POS_X(0), UI_POS_Y(5)}, "MaxW:", Color::white()},
+    {{UI_POS_X(8), UI_POS_Y(5)}, "Rat:", Color::white()},
+    {{UI_POS_X(15), UI_POS_Y(5)}, "Mar:", Color::white()},
+    // Row 6 — shape filter: sharpness / valley / min width
+    {{UI_POS_X(0), UI_POS_Y(6)}, "Shrp:", Color::white()},
+    {{UI_POS_X(8), UI_POS_Y(6)}, "Vly:", Color::white()},
+    {{UI_POS_X(15), UI_POS_Y(6)}, "MinW:", Color::white()},
+    // Row 7 — shape filter: flatness / symmetry
+    {{UI_POS_X(0), UI_POS_Y(7)}, "Flat:", Color::white()},
+    {{UI_POS_X(8), UI_POS_Y(7)}, "Sym:", Color::white()},
+    // Row 9 — envelope width (radius of the "Env" envelope above)
+    {{UI_POS_X(0), UI_POS_Y(9)}, "Smt:", Color::white()},
+};
+
+// ============================================================================
 // DroneSettingsView Constructor / Destructor
 // ============================================================================
 
 DroneSettingsView::DroneSettingsView(NavigationView& nav, const ScanConfig& config, DroneScanner* scanner_ptr, DroneDisplay* display) noexcept
     : ui::View()
-    , labels_({
-        // Row 2 — scan interval / volume
-        {{UI_POS_X(0), UI_POS_Y(2)}, "Int(ms):", Color::white()},
-        {{UI_POS_X(13), UI_POS_Y(2)}, "Vol:", Color::white()},
-        // Row 3 — rssi sensitivity / decrease cycles
-        {{UI_POS_X(0), UI_POS_Y(3)}, "Sens:", Color::white()},
-        {{UI_POS_X(13), UI_POS_Y(3)}, "Cyc:", Color::white()},
-        // Row 8 — frequency match radius
-        {{UI_POS_X(0), UI_POS_Y(8)}, "Mrg:", Color::white()},
-        // Row 15 — miss tolerance
-        {{UI_POS_X(11), UI_POS_Y(15)}, "Miss:", Color::white()},
-        // Row 17 — threat ladder thresholds
-        {{UI_POS_X(0), UI_POS_Y(17)}, "Lo:", Color::white()},
-        {{UI_POS_X(8), UI_POS_Y(17)}, "Md:", Color::white()},
-        {{UI_POS_X(16), UI_POS_Y(17)}, "Hi:", Color::white()},
-        {{UI_POS_X(23), UI_POS_Y(17)}, "Cr:", Color::white()},
-    })
-    , labels_shape_({
-        // Row 0 — CFAR block
-        {{UI_POS_X(0), UI_POS_Y(0)}, "CFAR:", Color::white()},
-        {{UI_POS_X(12), UI_POS_Y(0)}, "Ref:", Color::white()},
-        {{UI_POS_X(18), UI_POS_Y(0)}, "Grd:", Color::white()},
-        {{UI_POS_X(23), UI_POS_Y(0)}, "Thr:", Color::white()},
-        // Row 5 — shape filter: width / ratio / margin
-        {{UI_POS_X(0), UI_POS_Y(5)}, "MaxW:", Color::white()},
-        {{UI_POS_X(8), UI_POS_Y(5)}, "Rat:", Color::white()},
-        {{UI_POS_X(15), UI_POS_Y(5)}, "Mar:", Color::white()},
-        // Row 6 — shape filter: sharpness / valley / min width
-        {{UI_POS_X(0), UI_POS_Y(6)}, "Shrp:", Color::white()},
-        {{UI_POS_X(8), UI_POS_Y(6)}, "Vly:", Color::white()},
-        {{UI_POS_X(15), UI_POS_Y(6)}, "MinW:", Color::white()},
-        // Row 7 — shape filter: flatness / symmetry
-        {{UI_POS_X(0), UI_POS_Y(7)}, "Flat:", Color::white()},
-        {{UI_POS_X(8), UI_POS_Y(7)}, "Sym:", Color::white()},
-    })
+    // Captions come from the Flash tables above — see StaticLabels. The
+    // previous in-list ui::Labels initializers made the constructor allocate
+    // 752 B of vector payload from the same arena this view is carved out of.
+    , labels_{SETTINGS_LABELS, sizeof(SETTINGS_LABELS) / sizeof(SETTINGS_LABELS[0])}
+    , labels_shape_{SETTINGS_SHAPE_LABELS, sizeof(SETTINGS_SHAPE_LABELS) / sizeof(SETTINGS_SHAPE_LABELS[0])}
     // NOTE ON THE LAYOUT
     // ------------------
     // The view is 240x304 (the 16 px status bar is subtracted by
@@ -271,6 +316,17 @@ DroneSettingsView::DroneSettingsView(NavigationView& nav, const ScanConfig& conf
     , field_spectrum_max_width_({UI_POS_X(5), UI_POS_Y(5)}, 3, {2, 255}, 1, ' ')
     , field_spectrum_peak_sharpness_({UI_POS_X(5), UI_POS_Y(6)}, 3, {50, 250}, 5, ' ')
     , field_spectrum_peak_ratio_({UI_POS_X(12), UI_POS_Y(5)}, 3, {0, 255}, 5, ' ')
+    // VLY (Step 9 valley): ABSOLUTE flank-margin threshold in raw dB units.
+    // 0 = OFF (the whole block, including the O(width) dual-peak ridge scan,
+    // is skipped outright). RAISING it LOOSENS the filter — the Step-9 pass
+    // rule is "max flank margin < VLY". Range 0..200, step 5.
+    // DEPENDENCY: the settings preview does NOT scale 0..200 linearly — it
+    // normalizes the useful smooth-flank band 0..SPECTRUM_VALLEY_SMOOTH_REACH
+    // (constants.hpp = 84) onto its pedestal and saturates above it, because
+    // on a smooth monotone skirt the filter itself is inert above 84
+    // (margin >= 3*(D+1)). Values > 84 still bite plateau / second-lobe
+    // terrain inside the 6-bin probe window — that is why the UI range stays
+    // 200 instead of being clamped to 84.
     , field_spectrum_valley_depth_({UI_POS_X(12), UI_POS_Y(6)}, 3, {0, 200}, 5, ' ')
     // AUDIT FIX W3 (step 5 -> 1): flatness_pct = floor(high_count * 100 /
     // width) with high_count >= 1 always, so its PASS region collapses as
@@ -312,6 +368,13 @@ DroneSettingsView::DroneSettingsView(NavigationView& nav, const ScanConfig& conf
     // small=true (16x16): the row geometry above assumes the small glyph;
     // the former small=false (24x24) painted past the 240 px screen edge.
     , check_spectrum_envelope_({UI_POS_X(23), UI_POS_Y(7)}, 4, "Env", true)
+    // Envelope WIDTH ("Smt:", radius 1..4 → 3/5/7/9-tap). FREE row 9
+    // (verified: no widget at UI_POS_Y(9); preview starts at row 10, y 160).
+    // Label X(0)..X(40), field X(6) = 48..56 px — disjoint rects on the row,
+    // both 16 px tall, focus order preserved (row 8 → 9 → 10).
+    , field_spectrum_smooth_({UI_POS_X(6), UI_POS_Y(9)}, 1,
+                             {SPECTRUM_SMOOTH_RADIUS_MIN, SPECTRUM_SMOOTH_RADIUS_MAX},
+                             1, ' ')
     , check_median_enabled_({UI_POS_X(15), UI_POS_Y(8)}, 4, "Md+", true)
     // Threat shelf fields: length 4 — the range includes 4-glyph values
     // ("-120"); a 3-char field would paint outside its rect and leave stale
@@ -378,6 +441,7 @@ DroneSettingsView::DroneSettingsView(NavigationView& nav, const ScanConfig& conf
         &check_shape_bypass_,
         &check_robust_width_floor_,
         &check_spectrum_envelope_,
+        &field_spectrum_smooth_,
         &check_median_enabled_,
         &field_cfar_mode_,
         &field_cfar_ref_cells_,
@@ -648,6 +712,17 @@ DroneSettingsView::DroneSettingsView(NavigationView& nav, const ScanConfig& conf
         settings_dirty_ = true;
     };
 
+    // Smoothing radius — the width knob for the SAME envelope the "Env"
+    // checkbox gates. Range already enforces 1..4; clamp defensively against
+    // out-of-range pushes. 0 is deliberately unreachable (that is what the
+    // Env checkbox's OFF state means).
+    field_spectrum_smooth_.on_change = [this](int32_t v) {
+        if (v < SPECTRUM_SMOOTH_RADIUS_MIN) v = SPECTRUM_SMOOTH_RADIUS_MIN;
+        if (v > SPECTRUM_SMOOTH_RADIUS_MAX) v = SPECTRUM_SMOOTH_RADIUS_MAX;
+        settings_.spectrum_smooth_radius = static_cast<uint8_t>(v);
+        settings_dirty_ = true;
+    };
+
     // CFAR callbacks
     field_cfar_mode_.on_change_ctx = this;
     field_cfar_mode_.on_change = [](void* ctx, size_t, int32_t v) {
@@ -845,6 +920,10 @@ void DroneSettingsView::apply_settings_to_ui() noexcept {
     check_shape_bypass_.set_value(settings_.shape_bypass_enabled);
     check_robust_width_floor_.set_value(settings_.robust_width_floor_enabled);
     check_spectrum_envelope_.set_value(settings_.spectrum_envelope_enabled);
+    // trigger_change=false: the init pass must not mark the view "already
+    // modified" (same rationale as field_shape_sim_pct_).
+    field_spectrum_smooth_.set_value(
+        static_cast<int32_t>(settings_.spectrum_smooth_radius), false);
     check_median_enabled_.set_value(settings_.median_enabled);
     check_mahalanobis_.set_value(settings_.mahalanobis_enabled);
     field_mahalanobis_threshold_.set_value(static_cast<int32_t>(settings_.mahalanobis_threshold_x10));
@@ -911,6 +990,7 @@ void DroneSettingsView::set_shape_filter_visibility(bool visible) noexcept {
     check_shape_bypass_.hidden(!visible);
     check_robust_width_floor_.hidden(!visible);
     check_spectrum_envelope_.hidden(!visible);
+    field_spectrum_smooth_.hidden(!visible);
     check_median_enabled_.hidden(!visible);
     // CFAR fields are also gated by spectrum detection
     field_cfar_mode_.hidden(!visible);
