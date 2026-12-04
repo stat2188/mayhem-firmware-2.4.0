@@ -1181,11 +1181,50 @@ void DroneScannerUI::on_hide() {
 }
 
 void DroneScannerUI::paint(Painter& painter) {
-    (void)painter;
-    // Alert/error timer expiry is now handled in refresh_ui() to avoid
-    // requiring DroneScannerUI::paint() to be called every frame.
-    // This eliminates the need for this->set_dirty() in refresh_ui(),
-    // preventing full widget-tree repaints that cause screen flicker.
+    // ---- ALERT / ERROR STRIP (rows 274..283) ------------------------------
+    // show_alert()/show_error() used to set state NOTHING rendered (the old
+    // draw_alert_overlay() was deleted with the scanner-view envelope), so
+    // every alert in this file — DB load result, OOM refusal, init failure —
+    // was invisible. The strip sits in the 10-px band between drone_display_
+    // (rows 68..273) and the button row (284..311): no child widget owns it,
+    // so only this view can paint it.
+    //
+    // Timer EXPIRY stays in refresh_ui() (one comparison per frame, no
+    // repaint per frame); what changed is that the expiry transition now
+    // raises THIS view's dirty flag — a child's set_dirty() cannot repaint a
+    // region outside its own rect, and DroneDisplay::paint() gates on its
+    // dirty_flags_ anyway. Cost: one tree repaint per alert EVENT, not per
+    // frame; DroneDisplay's own paint draws nothing when its flags are clear.
+    //
+    // Error wins while both timers run (rarer, actionable); when it expires
+    // the still-running alert is redraw by that very expiry's repaint.
+    constexpr uint16_t STRIP_Y = 274;
+    constexpr uint16_t STRIP_H = 10;
+    constexpr uint16_t STRIP_W = DISPLAY_WIDTH;
+
+    if (!error_active_ && !alert_active_) {
+        // Clear-once: paint() runs for many reasons, only erase what we drew.
+        if (alert_strip_visible_) {
+            painter.fill_rectangle({0, STRIP_Y, STRIP_W, STRIP_H}, Color::black());
+            alert_strip_visible_ = false;
+        }
+        return;
+    }
+
+    const char* text = nullptr;
+    uint32_t color = COLOR_TEXT;
+    if (error_active_) {
+        text = error_to_string(last_error_);  // longest is 24 chars = 120 px
+        color = COLOR_CRITICAL_THREAT;
+    } else {
+        text = alert_message_;  // safe_str_copy NUL-terminates, <= 31 chars = 155 px
+    }
+
+    painter.fill_rectangle({0, STRIP_Y, STRIP_W, STRIP_H}, Color::black());
+    painter.draw_string({2, STRIP_Y + 1}, ui::font::fixed_5x8,
+                        Color::RGB(color), Color::black(),
+                        std::string_view(text));
+    alert_strip_visible_ = true;
 }
 
 void DroneScannerUI::show_alert(const char* message, uint32_t duration_ms) noexcept {
@@ -1194,6 +1233,7 @@ void DroneScannerUI::show_alert(const char* message, uint32_t duration_ms) noexc
     alert_active_ = true;
     alert_start_time_ = chTimeNow();
     alert_duration_ms_ = duration_ms;
+    set_dirty();  // the strip is painted by THIS view — flag the tree once
 }
 
 void DroneScannerUI::show_error(ErrorCode error, uint32_t duration_ms) noexcept {
@@ -1201,6 +1241,7 @@ void DroneScannerUI::show_error(ErrorCode error, uint32_t duration_ms) noexcept 
     last_error_ = error;
     error_start_time_ = chTimeNow();
     error_duration_ms_ = duration_ms;
+    set_dirty();
 }
 
 bool DroneScannerUI::on_touch(const ui::TouchEvent event) {
@@ -1235,21 +1276,27 @@ void DroneScannerUI::bigdisplay_update(BigDisplayColor color) noexcept {
 }
 
 void DroneScannerUI::refresh_ui() noexcept {
-    // Check alert/error timer expiry (moved from paint() to avoid full-tree repaint)
+    // Alert/error timer expiry: the TIMERS are polled here (never in
+    // paint() — that would need a repaint every frame), but clearing the
+    // state must repaint the STRIP this view owns: paint() erases it on the
+    // !active transition, and only THIS view's dirty flag reaches it.
+    // drone_display_.set_dirty() (the former call) could not: the strip rows
+    // are outside the child's rect, and DroneDisplay::paint() gates on its
+    // own dirty_flags_ — the old code therefore left the message on screen.
     {
         const SystemTime now = chTimeNow();
         if (alert_active_ && (now - alert_start_time_) >= alert_duration_ms_) {
             alert_active_ = false;
             // The OOM path in button_settings_.on_select() borrows the alert
-            // timer to display "MEM!" on the button itself (show_alert() has no
-            // renderer). Put the caption back — a no-op for every other alert,
-            // since this is the only writer of the "Set" label.
+            // timer for the "MEM!" BUTTON caption too (the strip now shows
+            // the same refusal text). Put the caption back — a no-op for
+            // every other alert, since this is the only writer of "Set".
             button_settings_.set_text("Set");
-            drone_display_.set_dirty();  // Force repaint to clear alert overlay
+            set_dirty();  // one tree repaint, on the EVENT — not per frame
         }
         if (error_active_ && (now - error_start_time_) >= error_duration_ms_) {
             error_active_ = false;
-            drone_display_.set_dirty();
+            set_dirty();
         }
     }
 
@@ -1770,7 +1817,7 @@ void DroneScannerUI::exit_sweep_mode(bool suppress_auto_restart) noexcept {
     // non-composite spectrum. set_gate_verdicts(nullptr, 0) only repaints when
     // something was actually stored (change detection), so this is a counter
     // test on the common path.
-    drone_display_.set_gate_verdicts(nullptr, 0);
+    drone_display_.set_gate_verdicts(nullptr, 0, nullptr, 0);
     // NOTE: Do NOT call set_active_sweep_windows(0) here.
     // The sweep waterfall mask must persist so paint() continues rendering
     // the static sweep WF snapshot in DB scan mode. The sweep WF freezes
@@ -2115,8 +2162,9 @@ void DroneScannerUI::update_sweep_pair_display() noexcept {
     // SMOOTHING LINE: push the chart-side radius BEFORE the data push below,
     // once per pair display (change-detected inside; invalidates band shadows
     // only on a real change, so the common no-op is one byte compare).
-    // Env OFF → 0 → the white line falls back to the raw vertex connector —
-    // exactly what the detector reads in that state (no render lie).
+    // Env OFF → 0 → the white line falls back to the raw vertex series —
+    // exactly what the detector reads in that state (no render lie) — still
+    // drawn SMOOTH_LINE_LIFT_PX above the bins like every other radius.
     drone_display_.set_smooth_radius(
         g_workspace_cfg.spectrum_envelope_enabled
             ? g_workspace_cfg.spectrum_smooth_radius
@@ -2351,7 +2399,7 @@ void DroneScannerUI::push_gate_verdicts() noexcept {
     // then skips the shelf line too.
     if (!g_workspace_cfg.spectrum_detection_enabled) {
         drone_display_.set_gate_overlay(GateOverlay{});
-        drone_display_.set_gate_verdicts(nullptr, 0);
+        drone_display_.set_gate_verdicts(nullptr, 0, nullptr, 0);
         return;
     }
 
@@ -2374,24 +2422,29 @@ void DroneScannerUI::push_gate_verdicts() noexcept {
     // chart repaints ONCE with the fresh limits AND the fresh markers.
     drone_display_.set_gate_overlay(build_gate_overlay());
 
-    std::array<GateVerdict, MAX_GATE_VERDICTS> out{};
-    size_t n = 0;
+    // NO MERGE BUFFER: the two segments go straight to the setter, which
+    // copies band 0 then band 1 into its member array. The old
+    // std::array<GateVerdict, MAX_GATE_VERDICTS> out{} here was 128 bytes of
+    // stack whose only job was concatenating them (per_band already caps each
+    // half at MAX/2 and set_gate_verdicts() clamps the total regardless).
+    const GateVerdict* src0 = nullptr;
+    size_t n0 = 0;
+    const GateVerdict* src1 = nullptr;
+    size_t n1 = 0;
     if (single < MAX_SWEEP_WINDOWS) {
         const size_t avail = static_cast<size_t>(sweep_[single].gate_verdict_count);
-        for (size_t i = 0; i < per_band && n < MAX_GATE_VERDICTS && i < avail; ++i) {
-            out[n++] = sweep_[single].gate_verdicts[i];
-        }
+        n0 = (avail < per_band) ? avail : per_band;
+        if (n0 != 0) src0 = sweep_[single].gate_verdicts.data();
     }
     if (dual) {
         const size_t avail = static_cast<size_t>(sweep_[w1].gate_verdict_count);
-        for (size_t i = 0; i < per_band && n < MAX_GATE_VERDICTS && i < avail; ++i) {
-            out[n++] = sweep_[w1].gate_verdicts[i];
-        }
+        n1 = (avail < per_band) ? avail : per_band;
+        if (n1 != 0) src1 = sweep_[w1].gate_verdicts.data();
     }
     // set_gate_verdicts() compares against what is already stored and raises
     // DIRTY_SPEC ONLY on a real change → an unchanged pass costs a handful of
     // field comparisons and no repaint.
-    drone_display_.set_gate_verdicts(out.data(), n);
+    drone_display_.set_gate_verdicts(src0, n0, src1, n1);
 }
 
 uint8_t DroneScannerUI::pair_first(uint8_t idx) const noexcept {

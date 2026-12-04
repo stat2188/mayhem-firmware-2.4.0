@@ -160,7 +160,8 @@ Lock Ordering (deadlock prevention):
   spectral_kurtosis.hpp         ~202    Higher-order statistics computation
   sweep_processor.hpp           ~89     FFT bin → composite pixel mapping
   sweep_processor.cpp           ~200+   Process frame, reorder frame
-  spectrum_envelope.hpp         ~114    3-tap FFT envelope helper
+  spectrum_envelope.hpp         ~114    3-tap FFT envelope helper (detector)
+  savitzky_golay.hpp            ~194    Savitzky-Golay fit for the white chart line
   sweep_sensitivity.hpp         ~247    Sweep prefilter + TBD-reachability helpers
   mini_waterfall.hpp            ~166    Compact scrolling waterfall
   waterfall_history.hpp         ~174    Multi-frame FFT ring buffer
@@ -168,7 +169,7 @@ Lock Ordering (deadlock prevention):
   spectrum_preview_widget.cpp   ~100+   Preview rendering
   freqman_types.hpp             ~23     freqman_type enum
 
-Total: 43 files, ~26,000 lines of C++ code.
+Total: 44 files, ~26,200 lines of C++ code.
 
 ================================================================================
 4. HARDWARE CONSTRAINTS & MEMORY BUDGET
@@ -290,7 +291,8 @@ Key Structures:
     bool dwell_enabled, confirm_count_enabled, noise_blacklist_enabled
     bool spectrum_detection_enabled, median_enabled
     bool spectrum_envelope_enabled     // spatial envelope kill switch (Env)
-    uint8_t spectrum_smooth_radius     // envelope width, 2r+1 taps (Smt:), 1..4
+    uint8_t spectrum_smooth_radius     // window 2r+1 (Smt:), 1..4: detector
+                                       // max-envelope BINS + chart SG-fit COLUMNS
     uint8_t spectrum_margin/min_width/max_width/sharpness/ratio/valley/flatness/symmetry
     bool mahalanobis_enabled
     uint8_t mahalanobis_threshold_x10
@@ -436,6 +438,57 @@ Sweep Architecture:
   │    9. Round-robin to next enabled window              │
   │   10. On full cycle: finalize_sweep_cycle()           │
   └──────────────────────────────────────────────────────┘
+
+Sweep Chart Legend (gate-activity overlay — render_gate_activity()):
+  Vertical scale is shared with the bars: everything power-mapped is drawn
+  relative to the bars' DISPLAY floor — the p25 shelf minus
+  RAW_VISUAL_HEADROOM (16), never below 0 — so a marker top and a bar top
+  are the same level. Visual only: the shelf recalculation (percentile +
+  shelf offset) and the white smoothing line are untouched and keep the
+  TRUE shelf, so a raised shelf can no longer push the raw spectrum out of
+  view while the smoothed line stays exactly where it was.
+
+    grey line     shelf floor (noise floor) — the "0" of the chart, pinned
+                  to the bottom row (true shelf, unchanged)
+    magenta dash  Step-3 entry gate (margin_gate units above the shelf,
+                  placed on the bars' display scale), dashed 2-on/2-off,
+                  keyed with an "M" at its left end; drawn only when the
+                  gate is set (non-zero). It OVERLAYS the spectrum: the "M"
+                  key and the reject letters use a transparent background,
+                  so the line draws over the picture without eating it.
+
+    2-px marker   a top-K candidate at its TRUE RF column, height = its
+                  power above the bars' display floor:
+                    green  = cleared the whole chain (Steps 3-11)
+                    red    = a step rejected it
+                    grey   = not evaluated (structurally unusable bin:
+                             edge skip / DC-notch bin)
+
+  Reject letters: EVERY step that rejected, not just the first one, so a
+  candidate failing several gates reports all of them:
+
+    M  Step 3  Margin      (entry gate — also keys the magenta line)
+    W  Step 5  Min Width   X  Step 6  Max Width
+    S  Step 7  Sharpness   R  Step 8  Peak Ratio
+    V  Step 9  Valley      F  Step 10 Flatness
+    Y  Step 11 Symmetry
+
+  Placement: the group is anchored above its own peak (clearing both the
+  bars and the white Savitzky-Golay smoothing line, which can overshoot a
+  rising slope) and drawn BOTTOM-UP as a vertical stack — first-fail letter
+  nearest the peak, later failures above it. A dual-sweep chart is only
+  ~17 px tall, i.e. room for a single letter; when the stack does not fit,
+  the group falls back to a single HORIZONTAL run starting at that anchor
+  (shifted left only when it would pass the right edge). Both forms are
+  clamped inside the chart and never overprint another group's letters or
+  the "M" key; a letter that still cannot be placed safely is dropped
+  rather than drawn on top of one already there.
+
+  Alert / error strip (rows 274-283, between the chart and the buttons):
+  show_alert()/show_error() render here — white text for an alert, red for
+  an error (error_to_string), error winning while both timers run. The
+  strip erases itself on the expiry repaint; paint() only ever erases what
+  it actually drew, so an unrelated repaint cannot leave a stale message.
 
 Key Constants:
   SWEEP_SLICE_BW          = 20 MHz (bandwidth per slice)

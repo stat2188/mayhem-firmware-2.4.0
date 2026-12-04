@@ -24,6 +24,15 @@ namespace drone_analyzer {
  * one-bin notch on a jagged slope — is exactly the lie that stops the raw
  * staircase from spawning phantom crests and truncated Step-4 edges.
  *
+ * SCOPE — DETECTOR ONLY. The sweep chart's white helper line deliberately
+ * does NOT run this operator: a max-hold can only raise a column, so from
+ * radius 2 up its trace renders as flat rectangular steps joined by vertical
+ * edges. The line runs a Savitzky-Golay fit over the SAME window instead —
+ * see savitzky_golay.hpp. One "Smt:" knob, two operators, each keeping the
+ * invariant its own consumer needs (this one's monotone-raising above, the
+ * line's "never sinks below a bin" in smoothed_line_power()); the pairing is
+ * documented at DroneDisplay::set_smooth_radius.
+ *
  * INVARIANTS (relied on by the scanner; N = radius, window = 2N+1):
  *  - MONOTONE-RAISING: dst[i] >= src[i] for every i. A margin gate measured on
  *    the envelope is always >= the same gate on raw => no peak can be lost.

@@ -147,6 +147,11 @@ private:
     char alert_message_[MAX_TEXT_LENGTH]{};
     uint32_t alert_start_time_{0};
     uint32_t alert_duration_ms_{0};
+    // True while the alert/error STRIP (rows 274..283) holds pixels this view
+    // painted — paint() erases exactly then, so a repaint for any OTHER
+    // reason never costs a fill and a stale message can never outlive its
+    // timer (the erase runs on the expiry repaint refresh_ui() raises).
+    bool alert_strip_visible_{false};
 
     bool error_active_{false};
     ErrorCode last_error_{ErrorCode::SUCCESS};
@@ -424,7 +429,11 @@ private:
      * @note  Call at the pair-completion point, BEFORE reset() clears them.
      *        set_gate_verdicts() repaints only on an actual change, so an
      *        unchanged pass costs a memcmp.
-     * @note  Stack: 128 B (MAX_GATE_VERDICTS output array). No heap.
+     * @note  Stack: ~0 B — no output array; the two per-window segments are
+     *        passed straight to DroneDisplay::set_gate_verdicts(), which
+     *        appends band 1 after band 0 in its own member storage. (The
+     *        former 128 B std::array<GateVerdict, MAX> merge buffer here
+     *        existed only to concatenate them.) No heap.
      */
     void push_gate_verdicts() noexcept;
 

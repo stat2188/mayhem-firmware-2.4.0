@@ -100,8 +100,10 @@ struct ScanConfig {
     //   classic 3-tap, byte-identical to the legacy compute_envelope_max3).
     //   Validated to [SPECTRUM_SMOOTH_RADIUS_MIN, SPECTRUM_SMOOTH_RADIUS_MAX]
     //   by DroneScanner::set_config(). The SAME number drives the sweep
-    //   chart's white smoothing line in CHART-COLUMN units — the granularity
-    //   divergence is documented at DroneDisplay::set_smooth_radius.
+    //   chart's white smoothing line in CHART-COLUMN units, with a
+    //   Savitzky-Golay fit instead of this max-hold — both divergences
+    //   (granularity AND operator) are documented at
+    //   DroneDisplay::set_smooth_radius.
     uint8_t spectrum_smooth_radius{DEFAULT_SPECTRUM_SMOOTH_RADIUS};
     uint8_t spectrum_margin{DEFAULT_SPECTRUM_MARGIN};            // Peak margin above noise (5 ≈ 1 dB; CFAR + post-filters do FP rejection)
     uint8_t spectrum_min_width{DEFAULT_SPECTRUM_MIN_WIDTH};      // Min signal width in bins (rejects narrow noise spikes)

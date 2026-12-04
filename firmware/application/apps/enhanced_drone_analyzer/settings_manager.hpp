@@ -117,8 +117,10 @@ struct SettingsStruct {
 
     // Spatial smoothing radius (window = 2·r+1) — mirrors
     // ScanConfig::spectrum_smooth_radius. Consumed by the detector (±r FFT
-    // BINS) AND by the sweep chart's white smoothing line (±r CHART COLUMNS —
-    // granularity divergence documented at DroneDisplay::set_smooth_radius).
+    // BINS, max-of-neighbours) AND by the sweep chart's white smoothing line
+    // (±r CHART COLUMNS, Savitzky-Golay fit — granularity AND operator
+    // divergence documented at DroneDisplay::set_smooth_radius, kernels in
+    // savitzky_golay.hpp).
     // UI: "Smt:" NumberField, row 9 of the shape block. Old settings files
     // lack the key → default 1 (classic 3-tap) after upgrade. Flash: 0 (struct
     // field), persistence additive (no SETTINGS_FILE_VERSION bump needed).

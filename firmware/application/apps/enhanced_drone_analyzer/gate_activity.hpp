@@ -42,9 +42,15 @@ namespace drone_analyzer {
  *
  * @note The underlying type MUST stay wide enough for all twelve bits. It
  *       was `uint8_t`: the four post-filter enumerators (1u<<8 .. 1u<<11)
- *       did not fit, and `gates_passed_mask |= static_cast<uint8_t>(...)`
- *       narrowed them to 0 — a silent no-op for every one of those steps.
- *       Both this enum and GateVerdict::gates_passed_mask are 16-bit now.
+ *       did not fit, and `mask |= static_cast<uint8_t>(...)` narrowed them
+ *       to 0 — a silent no-op for every one of those steps. Both this enum
+ *       and GateVerdict::gates_failed_mask are 16-bit now.
+ * @note A verdict records the slots that REJECTED (gates_failed_mask), not
+ *       the ones that passed: the chain is evaluated in full, so the failed
+ *       set IS the complete per-step report and is what the on-screen
+ *       stacked labels draw. Slots 8-11 are declared for the label table
+ *       and the detector's own step numbering, but can never be set here —
+ *       Steps 12-15 are not evaluated on the UI thread.
  */
 enum class ShapeGateBit : uint16_t {
     Step3_Margin       = 1u << 0,
@@ -62,9 +68,11 @@ enum class ShapeGateBit : uint16_t {
 };
 
 /** @brief Per-candidate shape-chain gate verdict (16 bytes SRAM).
- *  Records which shape steps cleared or rejected a detection candidate, the
+ *  Records EVERY shape step that rejected the detection candidate (the
+ *  failed mask), which step rejected FIRST (the detector's own order), the
  *  measured metrics, and the candidate's absolute RF — so the UI can place a
- *  marker on the spectrum without re-deriving bin geometry at paint time.
+ *  marker plus a stacked reject-label group on the spectrum without
+ *  re-deriving bin geometry at paint time.
  *
  *  No heap, no virtuals, no FP. All integers.
  */
@@ -73,10 +81,15 @@ struct GateVerdict {
     uint8_t  power{};             ///< Peak power at that bin (0-255, pre-shelf)
     uint8_t  margin{};            ///< peak - noise_floor (units)
     uint8_t  width{};             ///< Measured emission width in bins (Step 4)
-    uint16_t gates_passed_mask{}; ///< ShapeGateBit slots that did NOT reject
+    uint16_t gates_failed_mask{}; ///< ShapeGateBit slots that REJECTED this
+                                  ///< candidate (0 = none). Only slots 0-7 are
+                                  ///< ever set — Steps 12-15 are not evaluated
+                                  ///< here, so they can never reject.
     int8_t   reject_reason{-1};   ///< -1  = cleared Steps 3-11,
                                   ///<  0..11 = ShapeGateBit slot of the step
-                                  ///<          that rejected first,
+                                  ///<          that rejected FIRST (the
+                                  ///<          detector's reject order — the
+                                  ///<          chain itself keeps running),
                                   ///< 0x7F = not evaluated (null data, or a
                                   ///<          bin outside every sideband)
     uint8_t  pad{};               ///< Aligns `freq` to 8 bytes (struct = 16 B)
@@ -84,8 +97,12 @@ struct GateVerdict {
                                   ///< placeable (DC spike / underflow).
 
     [[nodiscard]] bool passed_all() const noexcept { return reject_reason == -1; }
-    [[nodiscard]] bool step_passed(ShapeGateBit bit) const noexcept {
-        return (gates_passed_mask & static_cast<uint16_t>(bit)) != 0;
+    /** @brief Did this step reject? false for a step that passed, for a gate
+     *  that is switched off (limit 0), and for a step that was never run
+     *  (Steps 12-15) — the mask only ever carries actual rejections.
+     */
+    [[nodiscard]] bool step_failed(ShapeGateBit bit) const noexcept {
+        return (gates_failed_mask & static_cast<uint16_t>(bit)) != 0;
     }
     /** @brief Value equality — consumed by DroneDisplay::set_gate_verdicts()
      *  change detection (an identical re-push must NOT force a repaint).
@@ -94,7 +111,7 @@ struct GateVerdict {
      */
     [[nodiscard]] bool operator==(const GateVerdict& o) const noexcept {
         return bin == o.bin && power == o.power && margin == o.margin
-            && width == o.width && gates_passed_mask == o.gates_passed_mask
+            && width == o.width && gates_failed_mask == o.gates_failed_mask
             && reject_reason == o.reject_reason && pad == o.pad && freq == o.freq;
     }
 };
@@ -149,6 +166,41 @@ constexpr size_t MAX_GATE_VERDICTS = 8;
  */
 constexpr size_t GATE_VERDICTS_PER_WINDOW = 4;
 
+/**
+ * @brief Chart columns one verdict's label group occupies (inclusive).
+ * @note Chart-relative column indices (0 = leftmost bar column) — the exact
+ *       index space render_composite_* marks in its incremental pass, so the
+ *       anti-ghost re-mark can use them without re-deriving pixel geometry.
+ */
+struct GlyphSpan {
+    uint16_t first{0};
+    uint16_t last{0};
+};
+
+/**
+ * @brief Label groups the LAST render_gate_activity() call placed.
+ *
+ * @note ANTI-GHOST CONTRACT (why this exists): a label's vertical anchor is
+ *       scanned over its own footprint ± smooth_radius (bars AND the
+ *       Savitzky-Golay line), i.e. over columns the glyph does NOT cover. A
+ *       data delta in one of those OUTER columns can therefore MOVE the
+ *       label while the label's own columns stay unmarked — the incremental
+ *       path then repaints only part of the old glyph and the trailing
+ *       render_gate_overlay() draws the new one beside the leftovers.
+ *       render_composite_partial_band() reads these spans and re-marks every
+ *       column of a span whose anchor window already carries a mark, so the
+ *       label is always repainted onto cleared pixels.
+ * @note Over-recording is safe (a few extra columns redrawn), under-
+ *       recording is not — hence the span covers the WHOLE geometric group
+ *       even when individual letters were dropped by the collision table.
+ * @note SRAM: 8 x 4 B + 1 B = 33 B per band (one per BandRenderCtx).
+ *       Stack: 0 B (member). No heap, no FP.
+ */
+struct GlyphLog {
+    GlyphSpan spans[MAX_GATE_VERDICTS]{};
+    uint8_t count{0};
+};
+
 /** @brief Convert a ShapeGateBit to a single-character label for on-screen display.
  *  @return Pointer to Flash-resident NUL-terminated string (1 char + NUL).
  */
@@ -189,8 +241,13 @@ constexpr size_t GATE_VERDICTS_PER_WINDOW = 4;
  * @param noise_floor p25 shelf of the usable bins.
  * @param overlay   Gate limits — RAW ScanConfig values, 0 = gate off.
  * @param verdict   Output: pass/fail per step + metrics + absolute frequency.
- * @return false when a step rejected (verdict.reject_reason = slot index),
- *         true when the candidate cleared Steps 3-11.
+ * @return false when a step rejected (verdict.reject_reason = the FIRST
+ *         rejecting slot), true when the candidate cleared Steps 3-11.
+ * @note  FULL CHAIN: every step is evaluated even after one has rejected —
+ *        the mirror's job is a complete per-step report for the stacked
+ *        on-screen labels (gates_failed_mask), while `reject_reason` alone
+ *        keeps the detector's first-fail order. Cost is bounded: at most
+ *        GATE_VERDICTS_PER_WINDOW chain runs per slice, each O(fragment).
  * @note  Full semantics, cost budget and the list of deliberate divergences
  *        from scanner.cpp::apply_shape_filters() live with the definition in
  *        gate_activity.cpp — one doc, one author.
@@ -255,14 +312,27 @@ constexpr size_t GATE_VERDICTS_PER_WINDOW = 4;
  * @param noise_floor Current shelf — markers are shifted by it exactly as the
  *                  bars are, so they share one vertical scale.
  * @param margin_gate Step-3 entry gate in units above the shelf (0 = off).
- *                  Drawn as a dashed line on the bars' own scale, i.e. at
- *                  height (margin_gate·h)>>8 above `noise_floor` — the exact
- *                  altitude a peak must reach before Step 3 can accept it.
- *                  Documented divergence: `noise_floor` is the display's
- *                  15th-percentile floor while the detector's frame shelf is
- *                  its p25 — same user offset, ±25th-vs-15th percentile.
- * @note Stack: ~48 bytes (the label anchor scan keeps ~10 ints live).
- *       Flash: ~550 bytes. No heap, no FP.
+ *                  Drawn dashed (2-on/2-off) on the bars' own scale and keyed
+ *                  with an "M" glyph at its left end, so the line is never an
+ *                  unexplained pink dash. Its altitude is the REAL Step-3
+ *                  threshold: anchor = the representative frame shelf of the
+ *                  verdicts THIS BAND shows (mean of power − margin, i.e. the
+ *                  p25+offset shelf their slices were judged against) plus
+ *                  margin_gate, mapped through the bars' scale relative to
+ *                  `noise_floor`. With no placeable verdict the anchor
+ *                  degrades to `noise_floor` (the former behaviour). The
+ *                  height is rounded to nearest and pinned to >= 2 rows so a
+ *                  sub-pixel margin can never land ON the grey floor row —
+ *                  at the defaults (margin 10, dual-sweep chart 17 px)
+ *                  (10*17)>>8 == 0, which is exactly how the line merged
+ *                  with the shelf and read as a stray pink dash.
+ * @param glyph_log  Optional OUT: the chart columns each verdict's label
+ *                  group occupies (see GlyphLog for the anti-ghost
+ *                  contract). Cleared on entry; nullptr = caller does not
+ *                  track labels.
+ * @note Stack: ~110 bytes (8 x 6 B LabelGeom + 8 B placement bits + ~40 B
+ *       of scalars) plus ~50 bytes in the anchor helper ~= 160 bytes.
+ *       Flash: ~1100 bytes. No heap, no FP.
  * @note Called through DroneDisplay::render_gate_overlay(), which
  *       render_composite_full_band() / render_composite_partial_band() invoke
  *       after the bars — the chart geometry (chart_start_x/y, chart_w/h,
@@ -277,21 +347,40 @@ constexpr size_t GATE_VERDICTS_PER_WINDOW = 4;
  *                       labels on the marker top alone.
  * @param composite_size Number of valid columns in `composite`.
  * @param smooth_radius  Radius of the white smoothing line. That line is the
- *                       (2r+1)-column MAX envelope of the same bars, so it can
- *                       stand ABOVE every bar top — a label anchored on the
- *                       bars alone would land on it. The anchor scan below
- *                       therefore widens by ±radius.
- * @note LABEL CONTRACT: a rejecting step's single-char label is drawn for
- *       EVERY placeable verdict, CLAMPED inside the chart (never dropped, never
- *       drawn past an edge). It sits one row above the topmost pixel of
- *       everything the glyph would cover — the marker, the bars under its
- *       5-px footprint, and the white smoothing line over that footprint ± its
- *       radius — i.e. above the detection peak and off the spectrum. The former
- *       `bar_y >= y0 + 8` guard silently discarded labels whose marker top
- *       came within 8 px of the chart top, and in DUAL-sweep mode the chart is
- *       only 17 px tall (SPECTRUM_H 58 / 2 − WF_HEADER_H 10 − 2), so any
- *       peak more than ~135 units above the shelf lost its letter — which is
- *       why only the low-margin "W" (Min Width) rejections stayed visible.
+ *                       (2r+1)-column Savitzky-Golay fit of the same bars,
+ *                       clamped to each bar and lifted SMOOTH_LINE_LIFT_PX
+ *                       above it (savitzky_golay.hpp) — so it can stand ABOVE
+ *                       every bar top (the fit overshoots a rising slope) and
+ *                       a label anchored on the bars alone would land on it.
+ *                       The anchor scan therefore widens by ±radius + 1
+ *                       column and re-evaluates the fit itself.
+ * @note LABEL CONTRACT — the three user-visible rules:
+ *       (1) EVERY failed step of a placeable verdict gets its single-char
+ *           label, not just the first-fail one: the chain is evaluated in
+ *           full (evaluate_candidate_gates), so gates_failed_mask carries
+ *           every rejection and the letters are laid out in chain order
+ *           (slot ascending). The FIRST-fail letter stays closest to the
+ *           peak, exactly where the old single letter sat.
+ *       (2) Placement is BOTTOM-UP when the group fits: letter j sits 8 px
+ *           above letter j-1, one row of air above the peak, clamped into
+ *           the chart. When the chart is too short for the whole group —
+ *           dual-sweep mode is only 17 px tall (SPECTRUM_H 58 / 2 −
+ *           WF_HEADER_H 10 − 2), room for ONE letter — the group falls back
+ *           to a single horizontal run above the peak, left to right in
+ *           chain order, shifted left only when it would pass the right
+ *           edge. A group of one is byte-identical to the old single letter.
+ *       (3) A letter that would overprint an already-placed letter is
+ *           DROPPED (letters are placed bottom-first, so a primary first-fail
+ *           letter is never sacrificed to a secondary one), and no letter is
+ *           ever drawn past an edge. Each letter keeps the old anchor rule:
+ *           one row above the topmost pixel of everything it covers — the
+ *           marker, the bars under its footprint and the white smoothing
+ *           line over that footprint ± radius (that line is a fit clamped to
+ *           the bars AND lifted above them, so it is measured column by
+ *           column, never assumed to sit at bar height).
+ *           The former `bar_y >= y0 + 8` guard silently discarded labels
+ *           whose marker top came within 8 px of the chart top, which is why
+ *           only the low-margin "W" (Min Width) rejections stayed visible.
  */
 void render_gate_activity(
     Painter& painter,
@@ -307,7 +396,8 @@ void render_gate_activity(
     uint8_t margin_gate,
     const uint8_t* composite,
     size_t composite_size,
-    uint8_t smooth_radius
+    uint8_t smooth_radius,
+    GlyphLog* glyph_log
 ) noexcept;
 
 } // namespace drone_analyzer

@@ -327,6 +327,7 @@ set(CPPSRC
 	apps/enhanced_drone_analyzer/drone_settings.cpp
 	apps/enhanced_drone_analyzer/drone_scanner_ui.cpp
 	apps/enhanced_drone_analyzer/drone_sweep_view.cpp
+	apps/enhanced_drone_analyzer/gate_activity.cpp
 	apps/enhanced_drone_analyzer/hardware_controller.cpp
 	apps/enhanced_drone_analyzer/mahalanobis_gate.cpp
 	apps/enhanced_drone_analyzer/rssi_detector.cpp

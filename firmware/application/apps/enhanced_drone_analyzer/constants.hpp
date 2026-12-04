@@ -1079,7 +1079,10 @@ constexpr uint8_t SWEEP_MAX_DETECTOR_LOOKS_PER_SLICE = 4;
 
 /**
  * @brief Noise margin for composite display floor subtraction.
- * @note render_composite suppresses bins below noise_floor + this.
+ * @note render_composite suppresses bins below the bars' DISPLAY floor
+ *       (raw_display_floor(noise_floor), i.e. RAW_VISUAL_HEADROOM units
+ *       under the shelf) + this — so a user-raised shelf can no longer push
+ *       the raw spectrum below the threshold and out of view.
  */
 constexpr uint8_t SWEEP_DISPLAY_NOISE_MARGIN = 8;
 
@@ -1245,12 +1248,26 @@ constexpr uint8_t DEFAULT_SPECTRUM_MIN_WIDTH = 40;
 constexpr uint8_t DEFAULT_SPECTRUM_MAX_WIDTH = 110;
 
 // ============================================================================
-// Spatial smoothing radius (envelope width) — detector + sweep-chart line
+// Spatial smoothing radius (window = 2r+1) — detector + sweep-chart line
 // ============================================================================
+// ONE knob, TWO deliberately different operators (both keyed on this radius):
+//   detector (scanner.cpp → spectrum_envelope.hpp): max-of-neighbours over
+//     ±r FFT BINS — its monotone-raising invariant is what keeps a weak peak
+//     above the Step-3 margin gate, so it may only ever RAISE a valley;
+//   chart line (savitzky_golay.hpp): Savitzky-Golay fit over ±r CHART
+//     COLUMNS — a max-hold renders as flat rectangular steps from radius 2
+//     up, while a least-squares fit is what the eye reads as "smoothed". The
+//     fit is floored and clamped to the bar's own power, so the trace still
+//     never sinks below a bin (see smoothed_line_power()).
+// The granularity divergence (bins vs columns) is documented at
+// DroneDisplay::set_smooth_radius.
 
 /**
  * @brief Default smoothing radius: 1 → 3-tap window = byte-identical legacy
- *        behaviour (compute_envelope_max3 spelling of compute_envelope_max_n).
+ *        behaviour (compute_envelope_max3 spelling of compute_envelope_max_n;
+ *        the chart line's r=1 row is the matching 3-tap mean — see
+ *        savitzky_golay.hpp, a degree-2 fit through 3 points would be the
+ *        identity and smooth nothing).
  * @note Flash: 0 (constexpr). SRAM: 0. One field in ScanConfig/SettingsStruct.
  */
 constexpr uint8_t DEFAULT_SPECTRUM_SMOOTH_RADIUS = 1;
@@ -1264,10 +1281,63 @@ constexpr uint8_t SPECTRUM_SMOOTH_RADIUS_MIN = 1;
  *       <= 2*r bins and fills notches < 2r+1 bins wide (see the NOTCH-ONLY
  *       invariant in spectrum_envelope.hpp) — the range stays inside the
  *       documented-safe envelope, and the display-side white line renders
- *       the SAME radius in chart COLUMNS (Divergence (6), documented at
- *       DroneDisplay::set_smooth_radius).
+ *       the SAME radius in chart COLUMNS, with the Savitzky-Golay operator
+ *       instead of the max-hold (Divergence (6), documented at
+ *       DroneDisplay::set_smooth_radius; kernel rows in savitzky_golay.hpp
+ *       — a static_assert there caps this constant).
  */
 constexpr uint8_t SPECTRUM_SMOOTH_RADIUS_MAX = 4;
+
+/**
+ * @brief White smoothing-line lift: the 1-px trace is drawn this many pixels
+ *        ABOVE the bin (bar top) it traces, so a vertex sitting exactly on
+ *        the bar top it follows is no longer indistinguishable from the bar.
+ *        2 px also reads fine — this is the one constant to turn.
+ * @note Applied only inside smoothed_line_y() (savitzky_golay.hpp), the single
+ *       place the line's Y is computed, so both chart renderers AND the
+ *       gate-label anchor in gate_activity.cpp move together — the anchor
+ *       must reserve the same lift or reject glyphs would land on the line.
+ * @note Flash: 0 (constexpr). SRAM: 0.
+ */
+constexpr uint8_t SMOOTH_LINE_LIFT_PX = 3;
+
+/**
+ * @brief Visual-only headroom between the noise shelf and the RAW bars of the
+ *        sweep chart: the raw columns are floor-subtracted with the shelf
+ *        MINUS this many units (never below 0) — see raw_display_floor().
+ * @note WHY: the shelf is a user-facing reference the operator may raise
+ *       (set_shelf_offset, SWEEP_SHELF_OFFSET_*) to read the gate geometry,
+ *       but raising it must never push the ORIGINAL spectrum out of the
+ *       visible zone: with the headroom, bins the shelf would swallow stay
+ *       drawn, while the shelf RECALCULATION (p15 percentile + offset), the
+ *       white smoothing line and the incremental shadow all keep the TRUE
+ *       shelf — the smoothed line stays the source of truth, only the raw
+ *       rendering is lifted.
+ * @note 16 > SWEEP_SHELF_OFFSET_MAX (9): even the maximum user offset leaves
+ *       the baseline observable. EVERY power-mapped element of the raw layer
+ *       shares this display floor through raw_display_floor() — both bar
+ *       renderers, the gate markers, the label anchors and the magenta gate
+ *       line — so their relative geometry (marker top == bar top, gate line
+ *       at its true level) is unchanged; only the white line stays put.
+ * @note Flash: ~0 (inlined). SRAM: 0. No heap, no FP.
+ */
+constexpr uint8_t RAW_VISUAL_HEADROOM = 16;
+
+/**
+ * @brief The floor the sweep-chart RAW bars actually draw with: the true
+ *        shelf minus RAW_VISUAL_HEADROOM, clamped at 0.
+ * @param noise_floor True display shelf (percentile + shelf offset).
+ * @return Subtraction floor for every raw-layer element (0..255).
+ * @note Single source of truth: called by BOTH band renderers
+ *       (drone_display.cpp) and by render_gate_activity() (gate_activity.cpp)
+ *       so bars, markers, anchors and the gate line can never drift apart.
+ * @note Stack: ~0 bytes (inlined). Flash: ~16 B per call site.
+ */
+inline constexpr uint8_t raw_display_floor(uint8_t noise_floor) noexcept {
+    return (noise_floor > RAW_VISUAL_HEADROOM)
+        ? static_cast<uint8_t>(noise_floor - RAW_VISUAL_HEADROOM)
+        : uint8_t{0};
+}
 
 /**
  * @brief Default minimum peak sharpness ratio (50-250)

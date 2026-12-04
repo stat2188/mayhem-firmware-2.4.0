@@ -712,10 +712,13 @@ DroneSettingsView::DroneSettingsView(NavigationView& nav, const ScanConfig& conf
         settings_dirty_ = true;
     };
 
-    // Smoothing radius — the width knob for the SAME envelope the "Env"
-    // checkbox gates. Range already enforces 1..4; clamp defensively against
-    // out-of-range pushes. 0 is deliberately unreachable (that is what the
-    // Env checkbox's OFF state means).
+    // Smoothing radius — the width knob for BOTH consumers of one number: the
+    // detector envelope the "Env" checkbox gates (max-of-neighbours, BINS)
+    // and the chart's white smoothing line (Savitzky-Golay fit, COLUMNS —
+    // savitzky_golay.hpp). Range already enforces 1..4; clamp defensively
+    // against out-of-range pushes. 0 is deliberately unreachable (that is
+    // what the Env checkbox's OFF state means — the chart then traces the
+    // raw vertex series).
     field_spectrum_smooth_.on_change = [this](int32_t v) {
         if (v < SPECTRUM_SMOOTH_RADIUS_MIN) v = SPECTRUM_SMOOTH_RADIUS_MIN;
         if (v > SPECTRUM_SMOOTH_RADIUS_MAX) v = SPECTRUM_SMOOTH_RADIUS_MAX;

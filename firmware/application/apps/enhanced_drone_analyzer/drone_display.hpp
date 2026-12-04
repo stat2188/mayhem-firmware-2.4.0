@@ -308,12 +308,23 @@ public:
     }
 
     /** @brief Set gate verdicts from the detection shape chain.
-     *  @param verdicts Array of GateVerdict (top-K candidates from evaluate_candidate_gates),
-     *                  or nullptr to clear.
-     *  @param count Number of valid verdicts (0..MAX_GATE_VERDICTS).
+     *  @param a,count_a   First source — band 0 of the displayed pair (or
+     *                     the only enabled window). nullptr/0 = none.
+     *  @param b,count_b   Second source — band 1, APPENDED after `a` in
+     *                     that order. nullptr/0 = none. Passing (nullptr,0,
+     *                     nullptr,0) clears the set.
      *  @note WIRED: DroneScannerUI::push_gate_verdicts() calls this once per
      *        sweep pass, after evaluate_gate_verdicts() accumulated the pass's
-     *        verdicts (see drone_scanner_ui.cpp).
+     *        verdicts (see drone_scanner_ui.cpp). The clear path
+     *        (exit_sweep_mode) uses the all-null form.
+     *  @note TWO SOURCES, NO MERGE BUFFER: the segments are copied straight
+     *        into the member array in order. The single-source form forced
+     *        the caller to concatenate them into a 128-byte stack array
+     *        first (std::array<GateVerdict, MAX_GATE_VERDICTS>) — dead work,
+     *        since this is the only consumer. The per-band split already caps
+     *        each half at MAX/2 and the TOTAL is clamped here regardless, so
+     *        two full halves can never overrun the budget; an overflowing
+     *        tail of `b` is dropped (same order the merge produced).
      *  @note Raises DIRTY_SPEC (FULL band repaint), not DIRTY_SPEC_DATA: the
      *        markers are glyphs overlaid on the bars, and the incremental
      *        path has no marker shadow to diff against — a full repaint is
@@ -322,28 +333,35 @@ public:
      *  @note CHANGE-DETECTED: an identical push (the common case — same
      *        verdicts re-emitted) costs at most MAX_GATE_VERDICTS field
      *        comparisons and no repaint; clearing an already-empty set is a
-     *        no-op. The nullptr branch still repaints when something WAS
-     *        stored (otherwise stale markers would persist).
-     *  Stack: ~16 bytes. SRAM: 0 (copies into member array). No heap.
+     *        no-op (the compare loop never runs with total == 0 == count).
+     *  Stack: ~40 bytes (clamps + compare/copy loops). SRAM: 0 (copies into
+     *        member array). No heap, no FP.
      */
-    void set_gate_verdicts(const GateVerdict* verdicts, size_t count) noexcept {
-        // nullptr means "clear" regardless of what the caller passed as count
+    void set_gate_verdicts(const GateVerdict* a, size_t count_a,
+                           const GateVerdict* b, size_t count_b) noexcept {
+        // nullptr means "no verdicts from that side" regardless of the count
         // — never dereference a null array with a non-zero count.
-        const size_t n = (verdicts == nullptr)
-            ? 0u
-            : ((count > MAX_GATE_VERDICTS) ? MAX_GATE_VERDICTS : count);
-        if (n == gate_verdict_count_) {
-            bool same = true;
-            for (size_t i = 0; i < n; ++i) {
-                if (!(gate_verdicts_[i] == verdicts[i])) {
-                    same = false;
-                    break;
-                }
-            }
-            if (same) return;  // no change (also covers clear-on-already-empty)
+        if (a == nullptr) count_a = 0;
+        if (b == nullptr) count_b = 0;
+        if (count_a > MAX_GATE_VERDICTS) count_a = MAX_GATE_VERDICTS;
+        if (count_b > MAX_GATE_VERDICTS - count_a) {
+            count_b = MAX_GATE_VERDICTS - count_a;
         }
-        for (size_t i = 0; i < n; ++i) gate_verdicts_[i] = verdicts[i];
-        gate_verdict_count_ = n;
+        const size_t total = count_a + count_b;
+
+        // Change detection BEFORE any write: members must not be touched on
+        // an identical push (that is what makes a re-emitted pass free).
+        bool same = (total == gate_verdict_count_);
+        for (size_t i = 0; same && i < total; ++i) {
+            const GateVerdict& src = (i < count_a) ? a[i] : b[i - count_a];
+            if (!(gate_verdicts_[i] == src)) same = false;
+        }
+        if (same) return;  // no change (also covers clear-on-already-empty)
+
+        for (size_t i = 0; i < total; ++i) {
+            gate_verdicts_[i] = (i < count_a) ? a[i] : b[i - count_a];
+        }
+        gate_verdict_count_ = total;
         invalidate_bands_full_repaint();
     }
 
@@ -361,18 +379,27 @@ public:
     }
 
     /** @brief Set the smoothing-line radius for BOTH sweep bands.
-     *  @param radius In CHART COLUMNS (window 2r+1); 0 = raw vertex connector
-     *         (the pre-feature white line, byte-for-byte).
+     *  @param radius In CHART COLUMNS (window 2r+1); 0 = the raw vertex
+     *         series (no fit — "Env" OFF), still lifted
+     *         SMOOTH_LINE_LIFT_PX above the bins like every other radius.
      *  @note Divergence (6): the detector applies the same NUMBER in FFT BINS
      *       (78.125 kHz each; ScanConfig::spectrum_smooth_radius) while the
      *       chart renders whole COLUMNS (range/240 ≈ 1.25-2.5 MHz on the
-     *       shipped 300-600 MHz windows = 16-32 bins/column). A bin-scale
-     *       envelope is sub-pixel at that zoom, so the line draws the SAME
-     *       max-envelope operator at display granularity: line >= the exact
-     *       bin-domain mirror (it never UNDERSTATES the smoothing), but it is
-     *       an upper-bound rendering, not a pixel-exact projection. The
-     *       detector's own invariants (SEGMENT-LOCAL DC gap, monotone raising)
-     *       are untouched.
+     *       shipped 300-600 MHz windows = 16-32 bins/column). The two sides
+     *       also run DIFFERENT operators on purpose:
+     *         detector — max-of-neighbours (spectrum_envelope.hpp): its
+     *           monotone-raising invariant is what keeps a weak peak above
+     *           the Step-3 margin gate, so it may only ever RAISE a valley;
+     *         chart line — Savitzky-Golay fit (savitzky_golay.hpp): a
+     *           least-squares fit is what an eye reads as "smoothed",
+     *           whereas a max-hold renders as flat rectangular steps from
+     *           radius 2 up (it can only raise a column, so its trace is a
+     *           staircase) and slides every signal edge r columns toward the
+     *           reader. The fit is floored to the bars' scale and clamped to
+     *           the bar's own power, so the trace still never sinks below a
+     *           bin and is lifted SMOOTH_LINE_LIFT_PX above it.
+     *       Same window, same knob, two jobs — the detector's SEGMENT-LOCAL
+     *       DC gap and monotone-raising invariants are untouched.
      *  @note CHANGE-DETECTED: a real change calls invalidate_bands_full_repaint()
      *       — the bar shadows do NOT depend on the radius, so without this the
      *       incremental path would repaint nothing and keep a stale line.
@@ -404,58 +431,6 @@ public:
         band2_.shadow_valid = false;
         dirty_flags_ |= DIRTY_SPEC;
         set_dirty();
-    }
-
-    /** @brief Render gate-activity overlay on the spectrum chart.
-     *  @param painter UI painter.
-     *  @param x0,y0 Origin of the spectrum chart area.
-     *  @param w,h Chart width/height in pixels.
-     *  @param f_min,f_max Frequency bounds of the chart.
-     *  @param noise_floor Current noise floor (for floor line).
-     *  @param composite This band's OWN bar series (the buffer the band
-     *        renderer drew its columns from) — used to anchor each reject
-     *        label above the drawn peak. May be nullptr (label then anchors
-     *        on the marker top alone).
-     *  @param composite_size Valid columns in `composite`.
-     *  @note The member `smooth_radius_` is forwarded as well: the white
-     *        smoothing line is a (2r+1)-column max envelope of `composite`,
-     *        so a label must clear that line too, not just the bars.
-     *  @note WIRED: called by render_composite_full_band() and
-     *        render_composite_partial_band() as their LAST draw step (after
-     *        bars and the scan-head marker), with the chart's own geometry, so
-     *        a marker column and a bar column are the same pixel column.
-     *        Every invocation repaints the whole marker set — that is what
-     *        keeps markers alive under the incremental column redraws.
-     *  @note Draws THREE things: the shelf floor line (always), the Step-3
-     *        margin-gate line from gate_overlay_.margin_gate (when != 0), and
-     *        the verdict markers (when count != 0) — so a pass with zero
-     *        verdicts still shows the user what the gate was.
-     *  @note Reject labels are CLAMPED into the chart and never skipped — see
-     *        the LABEL CONTRACT on render_gate_activity().
-     *  Stack: ~32 bytes (delegates to render_gate_activity). No heap.
-     */
-    void render_gate_overlay(
-        Painter& painter,
-        uint16_t x0, uint16_t y0,
-        uint16_t w, uint16_t h,
-        FreqHz f_min, FreqHz f_max,
-        uint8_t noise_floor,
-        const uint8_t* composite,
-        size_t composite_size
-    ) noexcept {
-        if (gate_verdict_count_ == 0 && gate_overlay_.margin_gate == 0) return;
-        render_gate_activity(
-            painter,
-            gate_verdicts_.data(),
-            gate_verdict_count_,
-            x0, y0, w, h,
-            f_min, f_max,
-            noise_floor,
-            gate_overlay_.margin_gate,
-            composite,
-            composite_size,
-            smooth_radius_
-        );
     }
 
     /**
@@ -785,21 +760,29 @@ private:
 
     /**
      * @brief Draw one bar column, then the white smoothing line AT THIS
-     *        column (the line is drawn directly over the raw bar).
-     * @note The bar keeps its own threshold-gated colour; the line is drawn
-     *       only where line_power >= threshold (a SUPERSET of bar-active at
-     *       any radius, since line = max(window) >= bar), eliminating the
-     *       sub-threshold white dot line bug of the original render_composite().
+     *        column, SMOOTH_LINE_LIFT_PX above the bar it traces.
+     * @note The bar keeps its own threshold-gated colour (the VISUAL power,
+     *       post raw raise); the line is drawn only where line_power >=
+     *       threshold on the TRUE scale. Since the visual raw raise the two
+     *       sets differ over the sub-shelf band (bars visible, line gated) —
+     *       deliberate, the line is the source of truth and did not move.
+     *       The original render_composite() sub-threshold white-dot-line bug
+     *       stays eliminated: line_active still gates every line pixel.
      * @param x Screen X coordinate
      * @param y Bar top Y (chart_start_y + chart_height - bar_height)
      * @param bar_height Bar height in pixels (>= 1)
      * @param color Bar color (RGB), or COLOR_BACKGROUND if below threshold
-     * @param line_y Y of the smoothed trace point (line power mapped with the
-     *        SAME floor/scale formula as the bar)
-     * @param line_active line_power >= display threshold
+     * @param line_y Y of the smoothed trace point — from smoothed_line_y():
+     *        line power mapped with the bars' height formula on the TRUE
+     *       shelf (the line did not move with the visual raw raise), then
+     *        lifted SMOOTH_LINE_LIFT_PX above the true bin and clamped into
+     *        the chart (callers never compute it themselves)
+     * @param line_active line_power >= display threshold (TRUE scale)
      * @param state EnvelopeState of the LINE series (replayed every column)
-     * @note Radius 0 ⇒ line_y == y and line_active ⇔ color != BACKGROUND ⇒
-     *       byte-identical rendering to the pre-feature connector.
+     * @note Radius 0 ⇒ line_power == TRUE bar power ⇒ the pre-feature
+     *       connector's series, drawn SMOOTH_LINE_LIFT_PX above the TRUE bin
+     *       (line_y derives from line_power, not from the raised bar's y —
+     *       since the visual raw raise those two differ by the headroom).
      * @note Stack: ~16 bytes. Flash: ~200 bytes. No heap, no FP.
      */
     void draw_bar_with_envelope(
@@ -819,7 +802,8 @@ private:
      * @note shadow points into file-scope s_dd (BSS) — NOT owned, never freed.
      * @note last_* fields snapshot every screen-visible input; any mismatch
      *       forces a full band repaint (correctness over speed).
-     * @note SRAM: ~36 B per instance (band_idx_ + 2x FreqHz pads 20 → 36).
+     * @note SRAM: ~69 B per instance (band_idx_ + 2x FreqHz pads 20 → 36,
+     *       plus the 33 B GlyphLog below).
      *       Stack: 0 B (member).
      */
     struct BandRenderCtx {
@@ -845,9 +829,88 @@ private:
         // construction, read by render_composite_full_band() — replaces the
         // fragile (&band == &band1_) pointer-identity check (M1 audit fix).
         uint8_t band_idx_{0};
+        // Chart columns the LAST render_gate_overlay() placed label groups in
+        // (anti-ghost contract: see GlyphLog in gate_activity.hpp). Written by
+        // the full path, READ by render_composite_partial_band()'s mark pass —
+        // a label whose anchor window was touched by a delta must have its own
+        // columns re-marked even when no delta landed inside them, or the
+        // incremental clear erases only part of the old glyph and the new one
+        // is drawn beside the leftovers.
+        GlyphLog glyph_log{};
     };
     BandRenderCtx band1_{};   // band 0: upper band (single mode renders here too)
     BandRenderCtx band2_{1};  // band 1: lower band (dual-sweep only)
+
+    /**
+     * @brief Render gate-activity overlay on the spectrum chart.
+     * @param band   Render context of the band being drawn — its GlyphLog is
+     *        filled with the chart columns each label group occupies, which
+     *        render_composite_partial_band() reads on the NEXT incremental
+     *        frame to re-mark the right columns (anti-ghost contract, see
+     *        GlyphLog in gate_activity.hpp). Declared down here because this
+     *        is the first point BandRenderCtx is a complete type.
+     * @param painter UI painter.
+     * @param x0,y0 Origin of the spectrum chart area.
+     * @param w,h Chart width/height in pixels.
+     * @param f_min,f_max Frequency bounds of the chart.
+     * @param noise_floor Current noise floor (for floor line).
+     * @param composite This band's OWN bar series (the buffer the band
+     *        renderer drew its columns from) — used to anchor each reject
+     *        label above the drawn peak. May be nullptr (label then anchors
+     *        on the marker top alone).
+     * @param composite_size Valid columns in `composite`.
+     * @note The member `smooth_radius_` is forwarded as well: the white
+     *       smoothing line is a (2r+1)-column Savitzky-Golay fit of
+     *       `composite`, clamped to the bars and lifted SMOOTH_LINE_LIFT_PX
+     *       above them, so a label must clear that line too, not just the
+     *       bars.
+     * @note WIRED: called by render_composite_full_band() and
+     *       render_composite_partial_band() as their LAST draw step (after
+     *       bars and the scan-head marker), with the chart's own geometry, so
+     *       a marker column and a bar column are the same pixel column.
+     *       Every invocation repaints the whole marker set — that is what
+     *       keeps markers alive under the incremental column redraws.
+     * @note Draws FOUR things: the shelf floor line (always), the Step-3
+     *       margin-gate line from gate_overlay_.margin_gate (when != 0 —
+     *       keyed with an "M"), and the verdict markers + stacked reject
+     *       letters (when count != 0) — so a pass with zero verdicts still
+     *       shows the user what the gate was.
+     * @note Reject labels follow the LABEL CONTRACT on render_gate_activity():
+     *       every failed step, bottom-up stack when it fits, horizontal run
+     *       otherwise, never past an edge, never overprinting.
+     * @note The early-out CLEARS band.glyph_log: stale spans would make the
+     *       incremental path re-mark columns whose labels no longer exist
+     *       (harmless over-redraw, but the log must mean "what is on screen").
+     * Stack: ~32 bytes (delegates to render_gate_activity). No heap.
+     */
+    void render_gate_overlay(
+        BandRenderCtx& band,
+        Painter& painter,
+        uint16_t x0, uint16_t y0,
+        uint16_t w, uint16_t h,
+        FreqHz f_min, FreqHz f_max,
+        uint8_t noise_floor,
+        const uint8_t* composite,
+        size_t composite_size
+    ) noexcept {
+        if (gate_verdict_count_ == 0 && gate_overlay_.margin_gate == 0) {
+            band.glyph_log.count = 0;
+            return;
+        }
+        render_gate_activity(
+            painter,
+            gate_verdicts_.data(),
+            gate_verdict_count_,
+            x0, y0, w, h,
+            f_min, f_max,
+            noise_floor,
+            gate_overlay_.margin_gate,
+            composite,
+            composite_size,
+            smooth_radius_,
+            &band.glyph_log
+        );
+    }
 
     /**
      * @brief Full composite render of one band (clear + title + all columns).
