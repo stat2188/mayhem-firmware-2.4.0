@@ -13,6 +13,7 @@
 #include "file_path.hpp"
 #include "baseband_api.hpp"
 #include "drone_scanner_ui.hpp"
+#include "push_guard.hpp"
 
 namespace drone_analyzer {
 
@@ -235,6 +236,17 @@ static SweepFieldID end_field_id(uint8_t w) noexcept {
 // ============================================================================
 // Helper: open frequency keypad with nav.push() — returns to sweep view on Done
 // ============================================================================
+// OOM GUARD (RAM audit): nav.push<FrequencyKeypadView>() bottoms out in
+// `operator new` → chHeapAlloc → on failure chDbgPanic("Out of Memory"). This
+// is the "клавиатура во вкладке SWP не вызывается" failure mode: the push is
+// the FIRST 2,864 B contiguous request made while DroneScannerUI (7,888 B)
+// AND DroneSweepView (2,712 B) are already on the nav stack, so it is the
+// allocation that first hits the ceiling of the 28,224 B arena. The probe in
+// push_guard.hpp runs FIRST — before spectrum_streaming_stop() — so a refusal
+// leaves the sweep view exactly as it was and reports through
+// SweepWindowView::show_mem_alert() (the button-level alerts are not reachable
+// from this free function).
+//
 // ZERO-HEAP CLOSURE CONTRACT (verified against GCC 9.2.1 bits/std_function.h):
 // std::function's inline storage on ARM32 is _M_max_size = sizeof(_Nocopy_types)
 // = 8 B. Any closure larger than 8 B falls back to operator new → chHeapAlloc
@@ -244,17 +256,30 @@ static SweepFieldID end_field_id(uint8_t w) noexcept {
 // SweepWindowView* (4 B)} = 8 B, alignment 4 → stored locally, zero heap.
 // All per-field work (target widget lookup, window-bound clamp, config mirror
 // write, scanner update) lives in SweepWindowView::on_freq_keypad_done().
-static void open_freq_keypad_push(
+// @return true if the keypad was pushed, false if the guard refused it.
+// @note Stack: ≤ 8 B + snprintf only inside the guard's detail path
+//       (caller-owned buffer) — well under the 512 B budget. Heap: the
+//       transient probe block (returned) plus the keypad view itself.
+static bool open_freq_keypad_push(
     NavigationView& nav,
     SweepFieldID field_id,
     FreqHz initial_hz,
     SweepWindowView& host) noexcept {
+    const PushBudget budget =
+        push_budget_for<FrequencyKeypadView>(KEYPAD_PUSH_CTOR_BUDGET_BYTES);
+    uint32_t probe_free = 0;
+    const PushVerdict verdict = probe_push_feasible(budget, &probe_free);
+    if (verdict != PushVerdict::Feasible) {
+        host.show_mem_alert(push_verdict_short(verdict));
+        return false;
+    }
     baseband::spectrum_streaming_stop();
     auto* new_view = nav.push<FrequencyKeypadView>(
         static_cast<rf::Frequency>(initial_hz));
     new_view->on_changed = [field_id, &host](rf::Frequency f) {
         host.on_freq_keypad_done(field_id, f);
     };
+    return true;
 }
 
 // ============================================================================
@@ -400,6 +425,18 @@ void SweepWindowView::bind(WindowData* data, uint8_t window_index) noexcept {
         });
         sync_to_widgets();
     }
+}
+
+void SweepWindowView::show_mem_alert(const char* const text) noexcept {
+    // Reuses the capacity-3 vector that bind() maintains: assign() to a
+    // 3-element initializer_list on a vector of size 3 does not reallocate,
+    // and the new title is ≤ 15 chars → std::string stays in SSO. Heap: 0 B.
+    // Stack: ~24 B of initializer_list temporaries.
+    labels_.set_labels({
+        {{UI_POS_X(0), UI_POS_Y(0)}, text, Color::white()},
+        {{UI_POS_X(0), UI_POS_Y(1)}, "Start", Color::white()},
+        {{UI_POS_X(0), UI_POS_Y(2)}, "End", Color::white()},
+    });
 }
 
 void SweepWindowView::sync_to_widgets() noexcept {

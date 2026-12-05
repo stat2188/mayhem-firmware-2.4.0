@@ -10,6 +10,7 @@
 
 #include "drone_types.hpp"
 #include "constants.hpp"
+#include "static_labels.hpp"
 
 namespace drone_analyzer {
 
@@ -172,6 +173,19 @@ public:
     void sync_to_widgets() noexcept;
 
     /**
+     * @brief Surface a push-guard refusal on the r0 title caption
+     * @param text ≤15-char caption ("MEM! no blk" / "MEM! tight" from
+     *        push_guard.hpp) so the copy stays inside the 15-char SSO buffer
+     * @note Called by open_freq_keypad_push() when the two-stage heap probe
+     *       refuses `nav.push<FrequencyKeypadView>()`. Rewrites the SAME
+     *       capacity-3 vector bind() maintains, so set_labels() reuses the
+     *       existing block — ZERO heap (the vector never grows past 3).
+     *       The title is restored by the next bind() (window switch).
+     * @note Stack: ~24 B (initializer_list temporaries). Heap: 0 B.
+     */
+    void show_mem_alert(const char* text) noexcept;
+
+    /**
      * @brief Frequency-keypad callback — invoked from the pushed keypad view
      * @param field_id Exact SweepFieldID that opened the keypad
      * @param f Frequency confirmed on the keypad (Hz)
@@ -257,17 +271,31 @@ public:
     // window's [Start, End] scan range on every entry path (encoder, keypad,
     // settings load) — a range outside the window is reset to the window
     // min/max instead of silently gating a band the sweep never visits.
-    ui::Labels labels_dw_{
+    //
+    // MEM: all three caption sets below are StaticLabels (Flash), not
+    // ui::Labels. ui::Labels would own std::vector<Label> payloads of
+    // 2×32 + 5×32 + 2×32 = 288 B of HEAP plus 3 block headers, grown inside
+    // SweepWindowView's constructor — the exact constructor the SWP/keypad
+    // heap probes are trying to fund. These captions never change after
+    // construction (only labels_ — the window title — does, and it stays
+    // ui::Labels). Reclaims 312 B of heap and 12 B of sizeof(SweepWindowView).
+    static constexpr StaticLabels::Entry LABELS_DW[] = {
         {{UI_POS_X(13), UI_POS_Y(0)}, "From", Color::white()},
         {{UI_POS_X(19), UI_POS_Y(0)}, "To", Color::white()},
     };
-    ui::Labels labels_dw_idx_{
+    static constexpr StaticLabels::Entry LABELS_DW_IDX[] = {
         {{UI_POS_X(12), UI_POS_Y(1)}, "1", Color::grey()},
         {{UI_POS_X(12), UI_POS_Y(2)}, "2", Color::grey()},
         {{UI_POS_X(12), UI_POS_Y(3)}, "3", Color::grey()},
         {{UI_POS_X(12), UI_POS_Y(4)}, "4", Color::grey()},
         {{UI_POS_X(12), UI_POS_Y(5)}, "5", Color::grey()},
     };
+    static constexpr StaticLabels::Entry LABELS_NAME[] = {
+        {{UI_POS_X(0), UI_POS_Y(8)}, "Range:", Color::white()},
+        {{UI_POS_X(0), UI_POS_Y(9)}, "Name:", Color::white()},
+    };
+    StaticLabels labels_dw_{LABELS_DW, 2};
+    StaticLabels labels_dw_idx_{LABELS_DW_IDX, 5};
     ui::NumberField field_dw0_start_{{UI_POS_X(13), UI_POS_Y(1)}, 5, {0, 7200}, 1, ' '};
     ui::NumberField field_dw0_end_{{UI_POS_X(19), UI_POS_Y(1)}, 5, {0, 7200}, 1, ' '};
     ui::NumberField field_dw1_start_{{UI_POS_X(13), UI_POS_Y(2)}, 5, {0, 7200}, 1, ' '};
@@ -283,10 +311,7 @@ public:
     // pick the range slot (R1..R5 of THIS window), then scroll a hardcoded
     // label from RANGE_NAMES (Flash-only strings). Detections landing in that
     // slot's range show the label on the drone list instead of "Unknown".
-    ui::Labels labels_name_{
-        {{UI_POS_X(0), UI_POS_Y(8)}, "Range:", Color::white()},
-        {{UI_POS_X(0), UI_POS_Y(9)}, "Name:", Color::white()},
-    };
+    StaticLabels labels_name_{LABELS_NAME, 2};
     ui::OptionsField field_label_slot_{
         {UI_POS_X(7), UI_POS_Y(8)},
         4,

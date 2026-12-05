@@ -119,7 +119,7 @@ Lock Ordering (deadlock prevention):
   MUST be acquired in ascending order only.
 
 ================================================================================
-3. FILE INVENTORY (43 files)
+3. FILE INVENTORY (50 files)
 ================================================================================
 
   File                          Lines   Purpose
@@ -168,8 +168,16 @@ Lock Ordering (deadlock prevention):
   spectrum_preview_widget.hpp   ~44     Settings preview widget
   spectrum_preview_widget.cpp   ~100+   Preview rendering
   freqman_types.hpp             ~23     freqman_type enum
+  shape_gate_logic.hpp          ~324    Shape-gate hit/miss geometry (SWP)
+  gate_activity.hpp             ~405    GateVerdict/GateOverlay + overlay API
+  gate_activity.cpp             ~940    render_gate_activity(), shelf math
+  push_guard.hpp                ~210    Two-stage nav.push<T>() heap probe
+                                      (STAGE 1 contiguous sizeof(T),
+                                      STAGE 2 ctor smalls) + verdict text
+  static_labels.hpp             ~81     StaticLabels: captions in Flash
+  static_labels.cpp             ~41     StaticLabels paint/a11y methods
 
-Total: 44 files, ~26,200 lines of C++ code.
+Total: 50 files, ~26,700 lines of C++ code.
 
 ================================================================================
 4. HARDWARE CONSTRAINTS & MEMORY BUDGET
@@ -1525,9 +1533,21 @@ RAM AUDIT (regression protection):
   display and ZERO scratch (the frame shelf is an exact p25 computed in the
   value domain, no buffer copy).
   Guards: static_assert(SWEEP_ARRAY_BUDGET_BYTES <= 1408),
-  static_assert(sizeof(SweepWindow) <= 240 + 64 + 256), a chHeapStatus()
-  headroom check before pushing DroneSettingsView, and the CI RAM sentinels
-  in .github/workflows/enhanced_drone_analyzer.yml (binary_size_check).
+  static_assert(sizeof(SweepWindow) <= 240 + 64 + 256), a two-stage
+  feasibility probe before EVERY nav.push<T>() (push_guard.hpp:
+  STAGE 1 = one contiguous sizeof(T) block, tested with the exact
+  first-fit walk operator new runs; STAGE 2 = the constructor's small
+  pieces measured while that block is held, taken as chHeapStatus()
+  free-list + chCoreStatus()). It covers the Settings, SWP, Load and
+  frequency-keypad pushes - a NULL there is a GUARANTEED
+  chDbgPanic("Out of Memory"), so the probe converts a hardfault into
+  an alert strip line ("MEM! no 5248B block" / "MEM! free=... need=...")
+  plus a "MEM!" button caption, and refuses BEFORE any teardown so the
+  view state is untouched. Captions that never change at runtime live in
+  Flash (StaticLabels, drone_settings.hpp/drone_sweep_view.hpp/
+  drone_scanner_ui.hpp) instead of ui::Labels vectors - 352 B of heap
+  reclaimed at construction. Plus the CI RAM sentinels in
+  .github/workflows/enhanced_drone_analyzer.yml (binary_size_check).
 
 Stack-Heavy Functions (monitored):
   CFARDetector::find_peaks()   — ~104 bytes (FrameState ~72 + candidates[16]);

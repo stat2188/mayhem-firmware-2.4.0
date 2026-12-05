@@ -13,6 +13,10 @@
 #include "ui_navigation.hpp"
 #include "ui_receiver.hpp"
 #include "spectrum_preview_widget.hpp"
+// StaticLabels lives in its own header (not here) so drone_scanner_ui.hpp and
+// drone_sweep_view.hpp can reuse the same zero-heap caption widget without
+// pulling this view — and its scanner/settings include chain — into them.
+#include "static_labels.hpp"
 
 namespace drone_analyzer {
 
@@ -76,57 +80,6 @@ public:
 private:
     const size_t length_;
     size_t selected_index_{0};
-};
-
-/**
- * @brief Caption set drawn from a compile-time table in Flash — 0 B of heap
- * @note Drop-in replacement for ui::Labels in this view only, for the same
- *       reason CfarModeSelector above replaces ui::OptionsField.
- * @note WHY: ui::Labels owns a std::vector<Label> where
- *       Label = Point(4) + std::string(24) + Color(2) = 32 B after padding
- *       (sizeof(std::string) is confirmed by the pair<size> note at the top
- *       of this header: 196 B / 7 entries = 28 B = 24 + 4). This view's 23
- *       captions (10 in labels_ + 13 in labels_shape_) therefore cost
- *       736 B of payload plus two block headers = 752 B of heap, taken from
- *       the SAME arena that `new DroneSettingsView` allocates from (see the
- *       MEMORY BUDGET note in drone_scanner_ui.hpp) — and the vector is grown
- *       inside the very constructor the two-stage heap probe in
- *       drone_scanner_ui.cpp is trying to fund. Every caption in this view is
- *       a string literal with Color::white() that is never re-set after
- *       construction, so the entries live in Flash (.rodata) and the widget
- *       keeps only a pointer plus a count (8 B, inside the view object).
- * @note Heap: 0 B (ui::Labels cost 752 B here). SRAM: 8 B per instance, both
- *       instances inside DroneSettingsView. Flash: 12 B per entry.
- * @note Uses the inherited hidden() switch only — deliberately NO
- *       set_labels(), because no caption here ever changes. A caption that
- *       must change at runtime belongs in ui::Labels, not here.
- */
-class StaticLabels : public ui::Widget {
-public:
-    struct Entry {
-        ui::Point pos;
-        const char* text;
-        ui::Color color;
-    };
-
-    StaticLabels(const Entry* entries, size_t count) noexcept
-        : ui::Widget(),
-          entries_{entries},
-          count_{count} {
-    }
-
-    StaticLabels(const StaticLabels&) = delete;
-    StaticLabels(StaticLabels&&) = delete;
-    StaticLabels& operator=(const StaticLabels&) = delete;
-    StaticLabels& operator=(StaticLabels&&) = delete;
-
-    void paint(ui::Painter& painter) override;
-    void getAccessibilityText(std::string& result) override;
-    void getWidgetName(std::string& result) override;
-
-private:
-    const Entry* entries_;
-    size_t count_;
 };
 
 class DroneSettingsView : public ui::View {

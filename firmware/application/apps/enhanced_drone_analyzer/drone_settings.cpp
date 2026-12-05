@@ -137,36 +137,8 @@ void CfarModeSelector::paint(ui::Painter& painter) {
 }
 
 // ============================================================================
-// StaticLabels — Flash-backed captions (see drone_settings.hpp)
+// StaticLabels — implementation lives in static_labels.cpp (shared widget)
 // ============================================================================
-
-void StaticLabels::paint(ui::Painter& painter) {
-    // Byte-for-byte the ui::Labels::paint() loop (ui_widget.cpp:426): the
-    // captions are positioned from screen_pos() because this widget's own
-    // rect stays empty, exactly like ui::Labels.
-    const ui::Point origin = screen_pos();
-    for (size_t i = 0; i < count_; ++i) {
-        const Entry& entry = entries_[i];
-        painter.draw_string(
-            entry.pos + origin,
-            style().font,
-            entry.color,
-            style().background,
-            entry.text);
-    }
-}
-
-void StaticLabels::getAccessibilityText(std::string& result) {
-    result = "";
-    for (size_t i = 0; i < count_; ++i) {
-        result += entries_[i].text;
-        result += ", ";
-    }
-}
-
-void StaticLabels::getWidgetName(std::string& result) {
-    result = "StaticLabels";
-}
 
 // Caption tables, constexpr so they land in .rodata (Flash) and cost zero
 // RAM — see the StaticLabels doc. UI_POS_X/UI_POS_Y are constant

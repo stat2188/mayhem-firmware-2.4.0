@@ -16,6 +16,7 @@
 
 #include "drone_types.hpp"
 #include "constants.hpp"
+#include "static_labels.hpp"
 #include "scanner.hpp"
 #include "scanner_thread.hpp"
 #include "drone_display.hpp"
@@ -84,13 +85,17 @@ private:
     DroneScanner* scanner_ptr_{nullptr};
     ScannerThread* scanner_thread_{nullptr};
 
-    ui::Labels labels_{
-        // 15 chars — exactly the SSO limit. The old "LNA   VGA   AMP  " (17)
-        // forced a heap allocation inside std::string on EVERY app open.
-        // Trailing pad spaces removed: they were invisible and pushed the
-        // literal over the SSO boundary. Field columns are untouched.
+    // MEM: the gain caption is StaticLabels (Flash), not ui::Labels.
+    // ui::Labels would own a std::vector<Label> payload of 1 × 32 B + an 8 B
+    // header = 40 B of HEAP grown inside DroneScannerUI's constructor — the
+    // 7,888 B block the app's own push has to fund. The caption never changes
+    // after construction, so the entry lives in .rodata. Reclaims 40 B of heap
+    // and 4 B of sizeof(DroneScannerUI) (pointer+count vs. vector header).
+    static constexpr StaticLabels::Entry LABELS_GAINS[] = {
+        // 15 chars — exactly the SSO limit the old std::string payload used.
         {{UI_POS_X(0), UI_POS_Y(0)}, "LNA   VGA   AMP", Color::white()},
     };
+    StaticLabels labels_{LABELS_GAINS, 1};
 
     ui::LNAGainField field_lna_{{UI_POS_X(4), 0}};
     ui::VGAGainField field_vga_{{UI_POS_X(11), 0}};
@@ -102,6 +107,10 @@ private:
     // on_change writes through to the scanner config (get→mutate→set); initial
     // value is pushed from the config at the end of the constructor.
     ui::NumberField field_rssi_dec_cyc_{{UI_POS_X_RIGHT(6), UI_POS_Y(0)}, 2, {1, 50}, 1, ' '};
+    // "cy" caption stays ui::Labels: its column is UI_POS_X_RIGHT(9), which
+    // reads the RUNTIME extern ui::screen_width (display-width agnostic), so
+    // the entry is not a constant expression and cannot live in a constexpr
+    // Flash table. Cost: one 1-entry vector = 40 B of heap.
     ui::Labels labels_cyc_{
         {{UI_POS_X_RIGHT(9), UI_POS_Y(0)}, "cy", Color::white()},
     };
