@@ -265,11 +265,21 @@ static bool open_freq_keypad_push(
     SweepFieldID field_id,
     FreqHz initial_hz,
     SweepWindowView& host) noexcept {
+    // The parent (DroneScannerUI) holds a pinned 5,248 B settings block while
+    // it is the active app. Hand it back BEFORE probing: STAGE 1 must measure
+    // the same arena `new` is about to walk, and a held reservation is 5,248 B
+    // that `new` will never see. Without this the keypad — the very push the
+    // "клавиатура во вкладке SWP не вызывается" bug was about — would be
+    // refused on an arena artificially short by the settings reservation.
+    push_slot::release();
     const PushBudget budget =
         push_budget_for<FrequencyKeypadView>(KEYPAD_PUSH_CTOR_BUDGET_BYTES);
     uint32_t probe_free = 0;
     const PushVerdict verdict = probe_push_feasible(budget, &probe_free);
     if (verdict != PushVerdict::Feasible) {
+        // Give the reservation back: the refusal must not silently leave the
+        // parent one block short for its own next push.
+        push_slot::acquire(sizeof(DroneSettingsView));
         host.show_mem_alert(push_verdict_short(verdict));
         return false;
     }

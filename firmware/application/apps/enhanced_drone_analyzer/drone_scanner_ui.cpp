@@ -66,6 +66,58 @@ SettingsStruct g_workspace_settings;
 // DroneDisplay::render_gate_overlay), which needs no scratch at all.
 
 // ============================================================================
+// Settings slot — a pinned sizeof(DroneSettingsView) block (OOM regression fix)
+// ============================================================================
+// WHY THIS EXISTS: `nav_.push<DroneSettingsView>()` needs ONE contiguous
+// sizeof(T) = 5,248 B (STAGE 1 in push_guard.hpp). By the time the user
+// presses Set the UI has been running for a while: ui::Label vectors,
+// transient std::strings and the scanner's own churn have SPLIT the arena,
+// and the core bump has already walked past them (chCoreAlloc never moves
+// back; chHeapFree only coalesces blocks that are free on BOTH sides). First
+// fit then finds no 5,248 B block → "MEM! ..." instead of the settings
+// screen, even though most of the 28,224 B arena is technically free.
+//
+// THE FIX: take that block while it is still trivially available and HOLD it.
+// The top of this constructor runs immediately after `new DroneScannerUI`
+// carved its own 7,888 B off the same core bump, so the very next bump bytes
+// are contiguous — a 5,248 B allocation there succeeds by construction.
+//   acquire   : top of this ctor + on_show() (best effort, idempotent)
+//   release   : only in the instant before the push, after the scanner thread
+//               is stopped, so the real `new` first-fits exactly this block
+//               (release → probe → push; nothing else allocates between)
+//   re-acquire: on_show(), right after DroneSettingsView was destroyed and
+//               its own block returned to the heap → first fit gets it back
+//   release   : destructor, so other apps get the 5,248 B back
+// Trade: 5,248 B of the 28,224 B arena are held while EDA is open — exactly
+// the budget that was unusable before (a fragment nobody could ever use).
+namespace {
+// The pinned block itself lives in push_slot (push_guard.hpp) so that the
+// SWP / keypad pushes in drone_sweep_view.cpp share the SAME reservation.
+
+bool settings_slot_acquire() noexcept {
+    return push_slot::acquire(sizeof(DroneSettingsView));
+}
+
+void settings_slot_release() noexcept {
+    push_slot::release();
+}
+
+// Probe + format in one call: true = the push is safe, false = mem_msg holds
+// the diagnostic line (STAGE 1 exhausted/fragmented or STAGE 2 reserve).
+bool settings_push_feasible(char* const mem_msg, const size_t cap) noexcept {
+    const PushBudget budget =
+        push_budget_for<DroneSettingsView>(SETTINGS_PUSH_CTOR_BUDGET_BYTES);
+    uint32_t probe_free = 0;
+    const PushVerdict verdict = probe_push_feasible(budget, &probe_free);
+    if (verdict == PushVerdict::Feasible) {
+        return true;
+    }
+    push_verdict_detail(mem_msg, cap, verdict, budget, probe_free);
+    return false;
+}
+}  // namespace
+
+// ============================================================================
 // Handler registration — placement-new to allow manual lifetime control.
 // ============================================================================
 void DroneScannerUI::register_handlers() noexcept {
@@ -480,6 +532,11 @@ DroneScannerUI::DroneScannerUI(NavigationView& nav) noexcept
     , big_display_{{BIG_FREQUENCY_X, BIG_FREQUENCY_Y, BIG_FREQUENCY_WIDTH, 52}, 0}
     , sweep_transition_guard_()
     , button_debounce_guard_() {
+    // Pin the settings block FIRST — the heap is at its most virgin state
+    // here (the 7,888 B for `new DroneScannerUI` has just come off the core
+    // bump), so the contiguous 5,248 B block is guaranteed to be available.
+    // See the "Settings slot" note above.
+    (void)settings_slot_acquire();
     add_children({
         &labels_,
         &field_lna_,
@@ -652,11 +709,15 @@ DroneScannerUI::DroneScannerUI(NavigationView& nav) noexcept
         // not have already left sweep mode exited. STAGE 1 covers the
         // FileLoadView block; STAGE 2 covers the inline `file_types` vector.
         button_load_.set_text("Load");
+        // Hand the pinned settings block back first so STAGE 1 measures the
+        // arena `new` will actually see (see "Settings slot" note at top).
+        push_slot::release();
         const PushBudget load_budget =
             push_budget_for<FileLoadView>(FILELOAD_PUSH_CTOR_BUDGET_BYTES);
         uint32_t load_free = 0;
         const PushVerdict load_verdict = probe_push_feasible(load_budget, &load_free);
         if (load_verdict != PushVerdict::Feasible) {
+            (void)push_slot::acquire(sizeof(DroneSettingsView));
             char mem_msg[40];
             push_verdict_detail(mem_msg, sizeof(mem_msg), load_verdict, load_budget, load_free);
             show_alert(mem_msg, ERROR_DURATION_MS);
@@ -761,41 +822,31 @@ DroneScannerUI::DroneScannerUI(NavigationView& nav) noexcept
             show_error(ErrorCode::HARDWARE_NOT_INITIALIZED, ERROR_DURATION_MS);
             return;
         }
-        // TWO-STAGE FEASIBILITY PROBE — OOM regression protection (RAM audit).
-        // The full rationale (why a raw chHeapStatus() comparison refused every
-        // push, why one sizeof(view)+slack demand was still too strict, and
-        // where the 384 B constructor budget comes from) lives in
-        // push_guard.hpp — the Settings, SWP and keypad pushes all run the
-        // SAME state-preserving test so a verdict means the same thing at
-        // every call site. What matters here:
-        //   STAGE 1 — one contiguous sizeof(DroneSettingsView) = 5,248 B block,
-        //             tested with the exact first-fit walk + chCoreAlloc
-        //             fallback operator new will run (chheap.c:132). NULL ⇒
-        //             chDbgPanic("Out of Memory") is GUARANTEED.
-        //   STAGE 2 — the constructor's small pieces (children_ = one exact
-        //             192 B insert + the transient 52 B path std::string from
-        //             SettingsFileManager::load() ≈ 260 B measured), measured
-        //             WHILE the view block is held, i.e. in exactly the state
-        //             the ctor will see, and taken as free-list + core because
-        //             small pieces may come from ANY fragment.
-        const PushBudget budget =
-            push_budget_for<DroneSettingsView>(SETTINGS_PUSH_CTOR_BUDGET_BYTES);
-        uint32_t probe_free = 0;
-        const PushVerdict verdict = probe_push_feasible(budget, &probe_free);
-        if (verdict != PushVerdict::Feasible) {
-            // The two stages fail for OPPOSITE reasons (no contiguous block
-            // for the view vs. not enough small pieces for the constructor)
-            // and need opposite fixes, so the alert names which one failed
-            // and with what numbers — "MEM!" alone could not be acted on.
-            // show_alert() copies into alert_message_[MAX_TEXT_LENGTH] (32),
-            // so a stack buffer is safe and both forms fit for any realistic
-            // free/size value.
+        // PINNED SLOT FIRST (see "Settings slot" at the top of this file):
+        // while we hold it, a contiguous sizeof(DroneSettingsView) = 5,248 B
+        // block is guaranteed to exist — release → probe → push below then
+        // hands it straight back to `new`. If we hold nothing (first press of
+        // the session, or a previous attempt gave it back and failed to
+        // re-take it), try to take one now, and if even that fails run the
+        // full probe HERE so the refusal happens before ANY teardown: the
+        // scanner keeps running, handlers stay registered, only the message
+        // changes.
+        if (!settings_slot_acquire()) {
             char mem_msg[40];
-            push_verdict_detail(mem_msg, sizeof(mem_msg), verdict, budget, probe_free);
-            show_alert(mem_msg, ERROR_DURATION_MS);
-            button_settings_.set_text("MEM!");
-            return;
+            if (!settings_push_feasible(mem_msg, sizeof(mem_msg))) {
+                show_alert(mem_msg, ERROR_DURATION_MS);
+                button_settings_.set_text("MEM!");
+                return;
+            }
         }
+        // Two-stage probe rationale (why raw chHeapStatus() was wrong, why one
+        // sizeof+slack demand was too strict, where the 384 B constructor
+        // budget comes from) lives in push_guard.hpp; the settings/SWP/keypad
+        // pushes all run the SAME state-preserving test. STAGE 2 = the
+        // constructor's small pieces (children_ = one exact 192 B insert +
+        // the transient 52 B path std::string from
+        // SettingsFileManager::load() ≈ 260 B measured), measured WHILE the
+        // view block is held, i.e. in exactly the state the ctor will see.
         // CRITICAL: Unregister message handlers BEFORE pushing sub-view.
         // Both views register handlers for ChannelSpectrumConfig / DisplayFrameSync.
         // Without explicit unregister, MessageHandlerMap hits chDbgPanic("MsgDblReg").
@@ -839,6 +890,25 @@ DroneScannerUI::DroneScannerUI(NavigationView& nav) noexcept
 
         // Refresh config from scanner (SWP view may have changed sweep settings)
         scanner_ptr_->get_config(g_workspace_cfg);
+
+        // HAND THE PINNED BLOCK BACK, now that everything is torn down and the
+        // scanner thread is stopped: the released block coalesces with its free
+        // neighbours and becomes the largest one on the heap, so first fit
+        // returns it to the `new` below. release → probe → push with nothing
+        // allocating in between is the whole trick: this is the moment where
+        // the 5,248 B block is guaranteed to be free.
+        settings_slot_release();
+        char mem_msg[40];
+        if (!settings_push_feasible(mem_msg, sizeof(mem_msg))) {
+            // Unreachable in practice (we just freed that very block) — kept as
+            // the last line of defence: the probe exists so that a race can
+            // never reach `operator new`. Re-take the reservation so the next
+            // press starts from a good state, then report.
+            (void)settings_slot_acquire();
+            show_alert(mem_msg, ERROR_DURATION_MS);
+            button_settings_.set_text("MEM!");
+            return;
+        }
         nav_.push<DroneSettingsView>(g_workspace_cfg, scanner_ptr_, &drone_display_);
     };
 
@@ -855,7 +925,7 @@ DroneScannerUI::DroneScannerUI(NavigationView& nav) noexcept
         // TWO-STAGE FEASIBILITY PROBE (push_guard.hpp) — this push was the
         // ONLY unguarded one of the three: `nav_.push<DroneSweepView>` reached
         // operator new directly, and a NULL there is a GUARANTEED
-        // chDbgPanic("Out of Memory"). STAGE 1 covers the 2,712 B view block;
+        // chDbgPanic("Out of Memory"). STAGE 1 covers the 2,704 B view block;
         // STAGE 2 covers the constructor's two children_ vectors (≈19 widgets
         // in SweepWindowView + ≈8 in DroneSweepView) and the OptionsField
         // option vector — 512 B.
@@ -863,11 +933,21 @@ DroneScannerUI::DroneScannerUI(NavigationView& nav) noexcept
         // refusal must leave the scanner, the message handlers and the sweep
         // composite EXACTLY as they were, so pressing SWP again retries a
         // clean push instead of resuming from a half-torn-down state.
+        //
+        // The pinned settings block is handed back FIRST: while we hold it,
+        // STAGE 1 would be measuring an arena that is 5,248 B poorer than the
+        // one `new` is about to see, and the probe must answer the question
+        // "would THIS push work right now", not "would it work if we held
+        // nothing". release() → probe → push keeps that invariant.
+        push_slot::release();
         const PushBudget budget =
             push_budget_for<DroneSweepView>(SWEEP_PUSH_CTOR_BUDGET_BYTES);
         uint32_t probe_free = 0;
         const PushVerdict verdict = probe_push_feasible(budget, &probe_free);
         if (verdict != PushVerdict::Feasible) {
+            // Take the reservation back so the next press starts from the
+            // same good state (release() above already happened).
+            (void)push_slot::acquire(sizeof(DroneSettingsView));
             char mem_msg[40];
             push_verdict_detail(mem_msg, sizeof(mem_msg), verdict, budget, probe_free);
             show_alert(mem_msg, ERROR_DURATION_MS);
@@ -1035,6 +1115,10 @@ DroneScannerUI::~DroneScannerUI() noexcept {
     portapack::receiver_model.disable();
     baseband::shutdown();
 
+    // Hand the pinned settings slot back — EDA is closed, the 5,248 B block
+    // belongs to whoever runs next (see "Settings slot" at the top of file).
+    settings_slot_release();
+
     // Ensure atomic flags are cleared on destruction
     button_debounce_guard_.clear();
     sweep_transition_guard_.clear();
@@ -1081,6 +1165,12 @@ void DroneScannerUI::on_show() {
 
     // Re-register handlers when becoming visible (after returning from sub-view)
     register_handlers();
+
+    // Re-acquire the pinned settings block: the sub-view that was just
+    // destroyed (Settings, SWP, keypad, file list) has returned its own block
+    // to the heap, so first fit hands this exact 5,248 B back. Best effort —
+    // if it fails here, button_settings_ retries on the next press.
+    (void)settings_slot_acquire();
 
     if (scanner_thread_ != nullptr && !scanner_thread_->is_active()) {
         scanner_thread_->start();

@@ -171,9 +171,9 @@ Lock Ordering (deadlock prevention):
   shape_gate_logic.hpp          ~324    Shape-gate hit/miss geometry (SWP)
   gate_activity.hpp             ~405    GateVerdict/GateOverlay + overlay API
   gate_activity.cpp             ~940    render_gate_activity(), shelf math
-  push_guard.hpp                ~210    Two-stage nav.push<T>() heap probe
+  push_guard.hpp                ~353    Two-stage nav.push<T>() heap probe
                                       (STAGE 1 contiguous sizeof(T),
-                                      STAGE 2 ctor smalls) + verdict text
+                                      STAGE 2 ctor smalls) + verdict text, push_slot reservation
   static_labels.hpp             ~81     StaticLabels: captions in Flash
   static_labels.cpp             ~41     StaticLabels paint/a11y methods
 
@@ -1541,9 +1541,24 @@ RAM AUDIT (regression protection):
   free-list + chCoreStatus()). It covers the Settings, SWP, Load and
   frequency-keypad pushes - a NULL there is a GUARANTEED
   chDbgPanic("Out of Memory"), so the probe converts a hardfault into
-  an alert strip line ("MEM! no 5248B block" / "MEM! free=... need=...")
-  plus a "MEM!" button caption, and refuses BEFORE any teardown so the
-  view state is untouched. Captions that never change at runtime live in
+  an alert strip line plus a "MEM!" button caption, and refuses BEFORE
+  any teardown so the view state is untouched. The line NAMES THE CAUSE,
+  because the two causes need opposite fixes:
+    "MEM! free=N need=M"  the heap is exhausted (total free < sizeof(T))
+    "MEM! blk=N need=M"   the heap is FRAGMENTED: total free >= sizeof(T)
+                          but no single block that big (N = the actual
+                          largest, found by bisecting the real allocator)
+  A pinned reservation (push_slot in push_guard.hpp) takes one
+  sizeof(DroneSettingsView) = 5,248 B block while the heap is still
+  virgin - at the top of the DroneScannerUI constructor, right after
+  `new DroneScannerUI` carved 7,888 B off the same core bump - and HOLDS
+  it. Every guarded push does release -> probe -> push so the probe and
+  `new` see the same arena, and on_show() takes the block back the
+  moment the sub-view was destroyed. Without the reservation the core
+  bump has already walked past the arena (chCoreAlloc never moves back)
+  and first fit finds no 5,248 B block even when most of the 28,216 B
+  is free. Returned by ~DroneScannerUI so other apps get it back.
+  Captions that never change at runtime live in
   Flash (StaticLabels, drone_settings.hpp/drone_sweep_view.hpp/
   drone_scanner_ui.hpp) instead of ui::Labels vectors - 352 B of heap
   reclaimed at construction. Plus the CI RAM sentinels in

@@ -126,10 +126,116 @@ constexpr PushBudget push_budget_for(const uint32_t reserve_bytes) noexcept {
 }
 
 /**
+ * @brief Total heap that is NOT held: free-list sum + untouched core bump.
+ * @note `chHeapStatus()` alone only sees blocks already returned by
+ *       `chHeapFree()` (chheap.c:250) and never the provider's bump region
+ *       (`h_provider = chCoreAlloc`, chheap.c:76), so it reports ~0 whenever
+ *       nothing has been freed yet — which is NOT the same as "no memory".
+ * @return bytes, 0 on any doubt
+ * @note Stack: 8 B. Heap: 0 B (pure read).
+ */
+inline uint32_t heap_total_free() noexcept {
+    size_t frag_free = 0;
+    (void)chHeapStatus(nullptr, &frag_free);
+    return static_cast<uint32_t>(frag_free + chCoreStatus());
+}
+
+// ----------------------------------------------------------------------------
+// The pinned push slot — one reservation that serves EVERY guarded push.
+// ----------------------------------------------------------------------------
+// WHY: STAGE 1 needs ONE contiguous sizeof(T) block. After the UI has been
+// running, first fit no longer finds one: the core bump has walked past the
+// arena (chCoreAlloc never moves back) and chHeapFree only coalesces blocks
+// that are free on BOTH sides, so the leftover is a pile of small fragments.
+// The remedy is to take a largest-view-sized block while the heap is still
+// virgin (the EDA root view ctor, right after `new DroneScannerUI` carved its
+// own block off the same core bump) and HOLD it:
+//
+//   release  → immediately before a push (after the sub-view teardown, so the
+//              block coalesces with its neighbours and becomes the biggest
+//              free one) → probe → `new T` first-fits exactly that block
+//   acquire  → from the parent's on_show(), right after the child was
+//              destroyed and its block returned to the heap
+//   acquire  → on a refusal, so the reservation is never silently lost
+//   release  → from the root view destructor, giving the bytes back to
+//              whoever runs next
+//
+// One slot covers all four views because their sizes are ordered:
+// DroneSettingsView (5,248) >= FrequencyKeypadView (2,864) >= DroneSweepView
+// (2,704) >= FileLoadView, so a released 5,248 B block always fits the child
+// that is about to be pushed; `bytes` remembers the largest request ever made.
+//
+// C++17 inline variables: exactly ONE instance program-wide, no guard
+// variable, no definition in any .cpp — both TUs that push views see the same
+// slot.
+namespace push_slot {
+inline void* block = nullptr;  ///< pinned heap block, nullptr when released
+inline size_t bytes = 0;       ///< size of the block, max ever requested
+
+/**
+ * @brief Take the reservation (idempotent) while EDA is the active app.
+ * @param need contiguous bytes the next push may require; 0 = "remembered
+ *        size", used by the re-acquire paths where the size is not the point
+ * @return true if a slot is held (now or already before this call)
+ * @note Stack: 0 B. Heap: only the FIRST successful call allocates — every
+ *       later call is a null check. The allocation is held, not consumed.
+ */
+inline bool acquire(const size_t need = 0) noexcept {
+    if (need > bytes) {
+        bytes = need;
+    }
+    if (block == nullptr && bytes != 0) {
+        block = chHeapAlloc(nullptr, bytes);
+    }
+    return block != nullptr;
+}
+
+/** @brief Hand the reservation back so `new` can take it. Stack/heap: 0 B. */
+inline void release() noexcept {
+    if (block != nullptr) {
+        chHeapFree(block);
+        block = nullptr;
+    }
+}
+}  // namespace push_slot
+
+/**
+ * @brief Largest single contiguous block allocatable, bounded by @p cap_hint.
+ * @param cap_hint upper bound of the search (normally `budget.view_bytes`)
+ * @return 0 .. @p cap_hint - 1 — a value < @p cap_hint is exactly the reason
+ *         STAGE 1 refused, i.e. the heap is FRAGMENTED rather than exhausted
+ * @note Bisection over the REAL allocator: ≤ log2(cap_hint) ≈ 13 alloc+free
+ *       pairs, run only inside a failure path (a button press), never in
+ *       paint()/ISR.
+ * @note State-preserving: every block is returned immediately and
+ *       `chHeapFree` coalesces it back with its free neighbours, so the heap
+ *       ends byte-identical to where it started. Nothing else allocates in
+ *       between: the caller runs on the UI thread with the scanner stopped.
+ * @note Stack: 16 B (lo/hi/void*). Heap: one transient block, always returned.
+ *       NO recursion (the loop is the iteration), NO STL.
+ */
+inline uint32_t largest_free_block(const uint32_t cap_hint) noexcept {
+    uint32_t lo = 0;
+    uint32_t hi = cap_hint;
+    while (hi > lo + 1U) {
+        const uint32_t mid = lo + ((hi - lo) >> 1);
+        void* const p = chHeapAlloc(nullptr, mid);
+        if (p != nullptr) {
+            chHeapFree(p);
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+/**
  * @brief Run the two-stage probe and return the verdict.
  * @param budget view block + ctor reserve to test
- * @param[out] free_bytes optional: stage-2 remaining bytes (0 when stage 1
- *             failed) so the caller can print real numbers
+ * @param[out] free_bytes optional: stage-2 remaining bytes when STAGE 1
+ *             passed, or the TOTAL free bytes when STAGE 1 failed — either
+ *             way the caller can print real numbers instead of a guess
  * @return Feasible ⇒ `nav.push<>()` can be executed; anything else ⇒ the push
  *         would reach `operator new` and panic, so the caller MUST refuse.
  * @note State-preserving: the stage-1 block is freed before returning, so the
@@ -148,6 +254,13 @@ inline PushVerdict probe_push_feasible(const PushBudget& budget,
     // ---- STAGE 1: exactly what operator new will do (chheap.c:132) ----
     void* const probe_block = chHeapAlloc(nullptr, budget.view_bytes);
     if (probe_block == nullptr) {
+        // Report what IS there, so the caller can tell "exhausted" (total <
+        // view_bytes) from "fragmented" (total >= view_bytes, no single
+        // block) — they need opposite fixes and were indistinguishable
+        // before ("MEM! no 5248B block" alone never said which).
+        if (free_bytes != nullptr) {
+            *free_bytes = heap_total_free();
+        }
         return PushVerdict::NoContiguousBlock;
     }
 
@@ -183,7 +296,12 @@ inline const char* push_verdict_short(const PushVerdict v) noexcept {
 }
 
 /**
- * @brief Full diagnostic line, for the alert strip (`char[40]`, ≤31 chars used).
+ * @brief Full diagnostic line, for the alert strip (`char[40]`, ≤26 chars used).
+ *
+ * Three forms, because they demand three different fixes:
+ *   "MEM! free=%lu need=%lu"  exhausted (total free < sizeof(T)), or STAGE 2
+ *   "MEM! blk=%lu need=%lu"   fragmented: total free is there, the largest
+ *                             single block (bisection) is not
  * @param buf caller-owned destination (never allocated here)
  * @param cap capacity of @p buf
  * @param v verdict from probe_push_feasible()
@@ -202,13 +320,34 @@ inline size_t push_verdict_detail(char* const buf, const size_t cap,
     // `long unsigned int` (e.g. the /havoc CI target), where %u is a
     // -Wformat mismatch. unsigned long is >= 32 bits on every C target, so
     // this form is correct everywhere without relying on <inttypes.h>.
-    const int written = (v == PushVerdict::NoContiguousBlock)
-        ? std::snprintf(buf, cap, "MEM! no %luB block",
-                        static_cast<unsigned long>(budget.view_bytes))
-        : std::snprintf(buf, cap, "MEM! free=%lu need=%lu",
-                        static_cast<unsigned long>(free_bytes),
-                        static_cast<unsigned long>(budget.reserve_bytes));
-    return (written < 0) ? 0U : static_cast<size_t>(written);
+    // Worst case "MEM! free=28224 need=5248" = 26 chars <= 31 used, so it
+    // always fits both the alert strip (MAX_TEXT_LENGTH 32) and char[40].
+    if (v == PushVerdict::NoContiguousBlock) {
+        // STAGE 1 failed. Two DIFFERENT causes, two different fixes, so say
+        // which one it was instead of only what was missing:
+        //   exhausted : total free < sizeof(T) → something really holds it
+        //   fragmented: total free >= sizeof(T) but no single block big
+        //              enough → find the actual largest block by bisection
+        const uint32_t total = (free_bytes != 0U) ? free_bytes : heap_total_free();
+        if (total < budget.view_bytes) {
+            return static_cast<size_t>(
+                std::snprintf(buf, cap, "MEM! free=%lu need=%lu",
+                              static_cast<unsigned long>(total),
+                              static_cast<unsigned long>(budget.view_bytes)));
+        }
+        const uint32_t largest = largest_free_block(budget.view_bytes);
+        return static_cast<size_t>(
+            std::snprintf(buf, cap, "MEM! blk=%lu need=%lu",
+                          static_cast<unsigned long>(largest),
+                          static_cast<unsigned long>(budget.view_bytes)));
+    }
+    if (v == PushVerdict::ReserveExhausted) {
+        return static_cast<size_t>(
+            std::snprintf(buf, cap, "MEM! free=%lu need=%lu",
+                          static_cast<unsigned long>(free_bytes),
+                          static_cast<unsigned long>(budget.reserve_bytes)));
+    }
+    return 0U;  // Feasible: callers only format a refusal
 }
 
 }  // namespace drone_analyzer
