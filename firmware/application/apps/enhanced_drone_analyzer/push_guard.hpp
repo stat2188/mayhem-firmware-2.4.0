@@ -198,10 +198,16 @@ inline const char* push_verdict_short(const PushVerdict v) noexcept {
 inline size_t push_verdict_detail(char* const buf, const size_t cap,
                                   const PushVerdict v, const PushBudget& budget,
                                   const uint32_t free_bytes) noexcept {
+    // %lu + unsigned long, NOT %u: on some toolchains uint32_t is a
+    // `long unsigned int` (e.g. the /havoc CI target), where %u is a
+    // -Wformat mismatch. unsigned long is >= 32 bits on every C target, so
+    // this form is correct everywhere without relying on <inttypes.h>.
     const int written = (v == PushVerdict::NoContiguousBlock)
-        ? std::snprintf(buf, cap, "MEM! no %uB block", budget.view_bytes)
-        : std::snprintf(buf, cap, "MEM! free=%u need=%u",
-                        free_bytes, budget.reserve_bytes);
+        ? std::snprintf(buf, cap, "MEM! no %luB block",
+                        static_cast<unsigned long>(budget.view_bytes))
+        : std::snprintf(buf, cap, "MEM! free=%lu need=%lu",
+                        static_cast<unsigned long>(free_bytes),
+                        static_cast<unsigned long>(budget.reserve_bytes));
     return (written < 0) ? 0U : static_cast<size_t>(written);
 }
 
