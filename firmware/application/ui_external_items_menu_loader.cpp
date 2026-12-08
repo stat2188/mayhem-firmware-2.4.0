@@ -287,6 +287,16 @@ namespace ui {
     if (!readResult)
         return false;
 
+    // ABI guard (RAM-audit follow-up): .ppma images embed absolute addresses
+    // of core symbols (NavigationView::appList & co), so an image built for a
+    // different VERSION_MD5 would jump into shifted flash. The menu builders
+    // already filter on this (load_all_external_items / grid above), but this
+    // direct entry point - USB `app <path>` and every menu on_select - used
+    // to run the image after checking only the sum-to-zero content checksum,
+    // which detects corruption, NOT a firmware/SD version mismatch.
+    if (application_information.app_version != VERSION_MD5)
+        return false;
+
     app.seek(0);
 
     if (application_information.m4_app_offset != 0) {

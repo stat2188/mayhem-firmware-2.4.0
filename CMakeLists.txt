@@ -64,6 +64,7 @@ project(portapack-h1)
 
 set(EXPECTED_GCC_VERSION "9.2.1")
 
+set(TREE_SALT "")
 set(VERSION "$ENV{VERSION_STRING}")
 if ("${VERSION}" STREQUAL "")
 	execute_process(
@@ -78,6 +79,42 @@ if ("${VERSION}" STREQUAL "")
 		set(VERSION "unknown")
 	else (GIT_VERSION_FOUND)
 		set(VERSION "${GIT_VERSION}")
+
+		# Salt VERSION_MD5 with the working-tree state (staged, unstaged and
+		# untracked files). External .ppma images embed ABSOLUTE addresses of
+		# core symbols (NavigationView::appList, the create_view<T> thunks, ...)
+		# and the loader rejects a stale image only when VERSION_MD5 differs
+		# from the app_version the image was compiled with
+		# (ui_external_items_menu_loader.cpp). The plain git short hash does
+		# NOT change until commit, so two builds of the same commit with
+		# different source edits used to share VERSION_MD5: a stale SD-card
+		# image then passed the version filter and jumped into shifted core
+		# addresses (hardfault or, worse, silent garbage). With this salt any
+		# source edit invalidates previously exported images until they are
+		# re-copied to the SD card. A clean tree hashes to the empty salt, so
+		# committed builds keep a byte-identical VERSION_MD5 to builds made
+		# before this change (released SD content still matches). Submodule
+		# *content* dirt (build artifacts) is ignored; a submodule pointer
+		# change still salts, because it can change code generation.
+		execute_process(
+			COMMAND git diff HEAD
+			WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
+			RESULT_VARIABLE GIT_DIFF_RESULT
+			ERROR_QUIET
+			OUTPUT_VARIABLE GIT_DIFF_TEXT
+		)
+		execute_process(
+			COMMAND git status --porcelain --ignore-submodules=dirty
+			WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
+			RESULT_VARIABLE GIT_STATUS_RESULT
+			ERROR_QUIET
+			OUTPUT_VARIABLE GIT_STATUS_TEXT
+		)
+		if (GIT_DIFF_RESULT EQUAL 0 AND GIT_STATUS_RESULT EQUAL 0 AND NOT "${GIT_DIFF_TEXT}${GIT_STATUS_TEXT}" STREQUAL "")
+			string(MD5 TREE_SALT_FULL "${GIT_DIFF_TEXT}${GIT_STATUS_TEXT}")
+			string(SUBSTRING "${TREE_SALT_FULL}" 0 8 TREE_SALT)
+			set(TREE_SALT "-${TREE_SALT}")
+		endif()
 	endif (GIT_VERSION_FOUND)
 
 	set(VERSION_NOHASH "dev")
@@ -88,7 +125,7 @@ endif()
 # Pure-CMake MD5 instead of `bash -c "echo ... | md5sum | head -c 8"`.
 # On Windows the bare name `bash` resolves to C:\Windows\System32\bash.exe
 # (WSL), not Git Bash, and its error output ended up inside VERSION_MD5.
-string(MD5 VERSION_MD5_FULL "${VERSION}")
+string(MD5 VERSION_MD5_FULL "${VERSION}${TREE_SALT}")
 string(SUBSTRING "${VERSION_MD5_FULL}" 0 8 VERSION_MD5)
 set(VERSION_MD5 "0x${VERSION_MD5}")
 
