@@ -26,6 +26,7 @@
 #define __UI_NAVIGATION_H__
 
 #include <vector>
+#include <array>
 #include <map>
 #include <utility>
 
@@ -69,12 +70,32 @@ enum modal_t {
     ABORT
 };
 
-class CstrCmp {
-   public:
-    bool operator()(const char* a, const char* b) const;
-};
+class NavigationView;  // AppInfo stores only a pointer to a factory function
 
-// Should only be used as part of the appList in NavigationView, the viewFactory will never be destroyed.
+// RAM AUDIT: was `ViewFactoryBase* viewFactory`. Two earlier shapes both cost
+// RAM: `new ViewFactory<T>()` (29 heap blocks ≈ 460 B of the shared arena,
+// never returned) and `static const AppFactory<T>::instance` (116 B in .data
+// PLUS 116 B of __cxa_guard bytes in .bss — a polymorphic object cannot be
+// constant-initialized, so GCC emits a dynamic init + one guard per T).
+// A plain function pointer IS a link-time constant: it sits inside the
+// flash-resident appList array, needs no object, no vtable and no guard ⇒
+// 0 B of RAM for the entire app registry.
+using ViewFactoryFn = std::unique_ptr<View> (*)(NavigationView& nav);
+
+/**
+ * @brief Per-app factory function (the appList `viewFactory` column).
+ * @tparam T the View type to instantiate
+ * @param nav navigation view the new view is created against
+ * @return owning pointer to the freshly `new`-ed view (one heap block)
+ * @note Flash: one small thunk per T (linker-merged). RAM: 0 B.
+ *       Stack: ≤ 12 B for the `new T(nav)` frame — far below 512 B.
+ */
+template <typename T>
+std::unique_ptr<View> create_view(NavigationView& nav) {
+    return std::unique_ptr<View>(new T(nav));
+}
+
+// Should only be used as part of the appList in NavigationView.
 class AppInfo {
    public:
     const char* id;  // MUST be unique! Used by serial command to start the app so it also has to make sense
@@ -82,7 +103,7 @@ class AppInfo {
     app_location_t menuLocation;
     Color iconColor;
     const Bitmap* icon;
-    ViewFactoryBase* viewFactory;  // Never destroyed, and I believe it's ok ;) Having a unique_ptr here breaks the initializer list of appList
+    ViewFactoryFn viewFactory;  // &create_view<T> — constant, flash-resident, never destroyed.
 };
 
 struct AppInfoConsole {
@@ -136,11 +157,16 @@ class NavigationView : public View {
      * Returns true if the handler was bound successfully. */
     bool set_on_pop(std::function<void()> on_pop);
 
-    // App list is used to preserve order, so the menu items in the menu grid can stay in place
-    // App map is used to look up apps by id used by serial app start
-    using AppMap = std::map<const char*, const AppInfo&, CstrCmp>;
-    using AppList = std::vector<AppInfo>;
-    static const AppMap appMap;
+    // App list is used to preserve order, so the menu items in the menu grid can stay in place.
+    // RAM AUDIT: a Flash-resident std::array replaces the std::vector — the
+    // vector allocated 29 × 24 B = 696 B from the shared RAM arena at static
+    // init and never returned it (every arena byte is a byte a pushed view
+    // cannot have). The initializer MUST list exactly 29 entries:
+    // too many = compile error; too few = trailing zero slots, which every
+    // consumer skips via the displayName/id null guards.
+    // App lookup by serial-command name is a linear scan in StartAppByName()
+    // (console-only path) — the old std::map cost ~29 heap nodes ≈ 930 B.
+    using AppList = std::array<AppInfo, 29>;
     static const AppList appList;
 
     bool StartAppByName(const char* name);  // Starts a View  (app) by name stored in appListFC. This is to start apps from console

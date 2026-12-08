@@ -127,6 +127,9 @@ void AppManagerView::refresh_list() {
     };
 
     for (auto& app : NavigationView::appList) {
+        if (app.displayName == nullptr) {
+            continue;  // zero-filled tail slot — skip MUST match get_app_info()
+        }
         app_list_index++;
 
         menu_view.add_item({app.displayName + std::string((app.id != nullptr && is_autostart_app(app.id)) ? padding(app.displayName) : ""),
@@ -269,6 +272,9 @@ std::string AppManagerView::get_app_info(uint16_t index, bool is_display_name) {
     std::string result;
 
     for (auto& app : NavigationView::appList) {
+        if (app.displayName == nullptr) {
+            continue;  // zero-filled tail slot — skip MUST match the menu build
+        }
         if (current_index == index) {
             return is_display_name ? std::string(app.displayName != nullptr ? app.displayName : "") : std::string(app.id != nullptr ? app.id : "");
         }

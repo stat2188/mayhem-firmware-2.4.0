@@ -83,81 +83,64 @@ namespace pmem = portapack::persistent_memory;
 
 namespace ui {
 
-bool CstrCmp::operator()(const char* a, const char* b) const {
-    return strcmp(a, b) < 0;
-}
-
-static NavigationView::AppMap generate_app_map(const NavigationView::AppList& appList) {
-    NavigationView::AppMap out;
-
-    for (auto& app : appList) {
-        if (app.id == nullptr) {
-            // Skip items with no id
-            continue;
-        }
-
-        auto res = out.emplace(app.id, app);
-        if (!res.second) {
-            chDbgPanic("Application cannot be added, ID not unique!");
-        }
-    }
-
-    return out;
-}
-
 // TODO(u-foka): Check consistency of command names (where we add rx/tx postfix)
-const NavigationView::AppList NavigationView::appList = {
+const NavigationView::AppList NavigationView::appList = {{
     /* HOME ******************************************************************/
-    {nullptr, "Receive", HOME, Color::cyan(), &bitmap_icon_receivers, new ViewFactory<ReceiversMenuView>()},
-    {nullptr, "Transmit", HOME, Color::cyan(), &bitmap_icon_transmit, new ViewFactory<TransmittersMenuView>()},
-    {nullptr, "Transceiver", HOME, Color::cyan(), &bitmap_icon_transceivers, new ViewFactory<TransceiversMenuView>()},
-    {"recon", "Recon", HOME, Color::green(), &bitmap_icon_scanner, new ViewFactory<ReconView>()},
-    {"capture", "Capture", HOME, Color::red(), &bitmap_icon_capture, new ViewFactory<CaptureAppView>()},
-    {"replay", "Replay", HOME, Color::green(), &bitmap_icon_replay, new ViewFactory<PlaylistView>()},
-    {"lookingglass", "Looking Glass", HOME, Color::green(), &bitmap_icon_looking, new ViewFactory<GlassView>()},
-    {"enhanced_drone_analyzer", "RSA", HOME, Color::green(), &bitmap_icon_tools_antenna, new ViewFactory<drone_analyzer::DroneScannerUI>()},
-    {nullptr, "Utilities", HOME, Color::cyan(), &bitmap_icon_utilities, new ViewFactory<UtilitiesMenuView>()},
-    {nullptr, "Games", HOME, Color::cyan(), &bitmap_icon_games, new ViewFactory<GamesMenuView>()},
-    {nullptr, "Settings", HOME, Color::cyan(), &bitmap_icon_setup, new ViewFactory<SettingsMenuView>()},
+    {nullptr, "Receive", HOME, Color::cyan(), &bitmap_icon_receivers, &create_view<ReceiversMenuView>},
+    {nullptr, "Transmit", HOME, Color::cyan(), &bitmap_icon_transmit, &create_view<TransmittersMenuView>},
+    {nullptr, "Transceiver", HOME, Color::cyan(), &bitmap_icon_transceivers, &create_view<TransceiversMenuView>},
+    {"recon", "Recon", HOME, Color::green(), &bitmap_icon_scanner, &create_view<ReconView>},
+    {"capture", "Capture", HOME, Color::red(), &bitmap_icon_capture, &create_view<CaptureAppView>},
+    {"replay", "Replay", HOME, Color::green(), &bitmap_icon_replay, &create_view<PlaylistView>},
+    {"lookingglass", "Looking Glass", HOME, Color::green(), &bitmap_icon_looking, &create_view<GlassView>},
+    {"enhanced_drone_analyzer", "RSA", HOME, Color::green(), &bitmap_icon_tools_antenna, &create_view<drone_analyzer::DroneScannerUI>},
+    {nullptr, "Utilities", HOME, Color::cyan(), &bitmap_icon_utilities, &create_view<UtilitiesMenuView>},
+    {nullptr, "Games", HOME, Color::cyan(), &bitmap_icon_games, &create_view<GamesMenuView>},
+    {nullptr, "Settings", HOME, Color::cyan(), &bitmap_icon_setup, &create_view<SettingsMenuView>},
     /* RX ********************************************************************/
     // {"adsbrx", "ADS-B", RX, Color::green(), &bitmap_icon_adsb, new ViewFactory<ADSBRxView>()},
     // {"ais", "AIS Boats", RX, Color::green(), &bitmap_icon_ais, new ViewFactory<AISAppView>()},
-    {"aprsrx", "APRS", RX, Color::green(), &bitmap_icon_aprs, new ViewFactory<APRSRXView>()},
-    {"audio", "Audio", RX, Color::green(), &bitmap_icon_speaker, new ViewFactory<AnalogAudioView>()},
-    {"blerx", "BLE Rx", RX, Color::green(), &bitmap_icon_btle, new ViewFactory<BLERxView>()},
-    {"pocsag", "POCSAG", RX, Color::green(), &bitmap_icon_pocsag, new ViewFactory<POCSAGAppView>()},
+    {"aprsrx", "APRS", RX, Color::green(), &bitmap_icon_aprs, &create_view<APRSRXView>},
+    {"audio", "Audio", RX, Color::green(), &bitmap_icon_speaker, &create_view<AnalogAudioView>},
+    {"blerx", "BLE Rx", RX, Color::green(), &bitmap_icon_btle, &create_view<BLERxView>},
+    {"pocsag", "POCSAG", RX, Color::green(), &bitmap_icon_pocsag, &create_view<POCSAGAppView>},
     // {"radiosonde", "Radiosnde", RX, Color::green(), &bitmap_icon_sonde, new ViewFactory<SondeView>()},
-    {"search", "Search", RX, Color::yellow(), &bitmap_icon_search, new ViewFactory<SearchView>()},
-    {"subghzd", "SubGhzD", RX, Color::yellow(), &bitmap_icon_remote, new ViewFactory<SubGhzDView>()},
+    {"search", "Search", RX, Color::yellow(), &bitmap_icon_search, &create_view<SearchView>},
+    {"subghzd", "SubGhzD", RX, Color::yellow(), &bitmap_icon_remote, &create_view<SubGhzDView>},
     // {"weather", "Weather", RX, Color::green(), &bitmap_icon_thermometer, new ViewFactory<WeatherView>()},
     /* TX ********************************************************************/
-    {"aprstx", "APRS TX", TX, ui::Color::green(), &bitmap_icon_aprs, new ViewFactory<APRSTXView>()},
-    {"bletx", "BLE Tx", TX, ui::Color::green(), &bitmap_icon_btle, new ViewFactory<BLETxView>()},
-    {"ooktx", "OOK", TX, ui::Color::yellow(), &bitmap_icon_remote, new ViewFactory<EncodersView>()},
-    {"rdstx", "RDS", TX, ui::Color::green(), &bitmap_icon_rds, new ViewFactory<RDSView>()},
-    {"touchtune", "TouchTune", TX, ui::Color::green(), &bitmap_icon_touchtunes, new ViewFactory<TouchTunesView>()},
+    {"aprstx", "APRS TX", TX, ui::Color::green(), &bitmap_icon_aprs, &create_view<APRSTXView>},
+    {"bletx", "BLE Tx", TX, ui::Color::green(), &bitmap_icon_btle, &create_view<BLETxView>},
+    {"ooktx", "OOK", TX, ui::Color::yellow(), &bitmap_icon_remote, &create_view<EncodersView>},
+    {"rdstx", "RDS", TX, ui::Color::green(), &bitmap_icon_rds, &create_view<RDSView>},
+    {"touchtune", "TouchTune", TX, ui::Color::green(), &bitmap_icon_touchtunes, &create_view<TouchTunesView>},
     /* TRX ********************************************************************/
-    {"microphone", "Mic", TRX, Color::green(), &bitmap_icon_microphone, new ViewFactory<MicTXView>()},
+    {"microphone", "Mic", TRX, Color::green(), &bitmap_icon_microphone, &create_view<MicTXView>},
     /* UTILITIES *************************************************************/
-    {"filemanager", "File Manager", UTILITIES, Color::green(), &bitmap_icon_dir, new ViewFactory<FileManagerView>()},
-    {"freqman", "Freq. Manager", UTILITIES, Color::green(), &bitmap_icon_freqman, new ViewFactory<FrequencyManagerView>()},
-    {"iqtrim", "IQ Trim", UTILITIES, Color::orange(), &bitmap_icon_trim, new ViewFactory<IQTrimView>()},
-    {"notepad", "Notepad", UTILITIES, Color::dark_cyan(), &bitmap_icon_notepad, new ViewFactory<TextEditorView>()},
-    {nullptr, "Debug", UTILITIES, Color::light_grey(), &bitmap_icon_debug, new ViewFactory<DebugMenuView>()},
+    {"filemanager", "File Manager", UTILITIES, Color::green(), &bitmap_icon_dir, &create_view<FileManagerView>},
+    {"freqman", "Freq. Manager", UTILITIES, Color::green(), &bitmap_icon_freqman, &create_view<FrequencyManagerView>},
+    {"iqtrim", "IQ Trim", UTILITIES, Color::orange(), &bitmap_icon_trim, &create_view<IQTrimView>},
+    {"notepad", "Notepad", UTILITIES, Color::dark_cyan(), &bitmap_icon_notepad, &create_view<TextEditorView>},
+    {nullptr, "Debug", UTILITIES, Color::light_grey(), &bitmap_icon_debug, &create_view<DebugMenuView>},
     //{"testapp", "Test App", UTILITIES, Color::dark_grey(), nullptr, new ViewFactory<TestView>()},
     // Dangerous apps.
-    {nullptr, "Flash Utility", UTILITIES, Color::red(), &bitmap_icon_peripherals_details, new ViewFactory<FlashUtilityView>()},
-};
-
-const NavigationView::AppMap NavigationView::appMap = generate_app_map(NavigationView::appList);
+    {nullptr, "Flash Utility", UTILITIES, Color::red(), &bitmap_icon_peripherals_details, &create_view<FlashUtilityView>},
+}};
 
 bool NavigationView::StartAppByName(const char* name) {
     home(false);
 
-    auto it = appMap.find(name);
-    if (it != appMap.end()) {
-        push_view(std::unique_ptr<View>(it->second.viewFactory->produce(*this)));
-        return true;
+    // Linear scan over the Flash-resident appList (console-only path —
+    // O(n) over 29 entries is irrelevant here). Replaces appMap.find():
+    // the std::map cost ~29 heap nodes (~930 B) to index 29 C strings.
+    for (const auto& app : appList) {
+        if (app.id == nullptr || app.viewFactory == nullptr) {
+            continue;  // zero-filled slot / menu-only entry
+        }
+        if (strcmp(app.id, name) == 0) {
+            push_view(app.viewFactory(*this));
+            return true;
+        }
     }
 
     return false;
@@ -779,11 +762,14 @@ void NavigationView::handle_autostart() {
 
 void add_apps(NavigationView& nav, BtnGridView& grid, app_location_t loc) {
     for (auto& app : NavigationView::appList) {
+        if (app.displayName == nullptr || app.viewFactory == nullptr) {
+            continue;  // zero-filled tail slot (std::array, RAM-audit note)
+        }
         if (app.menuLocation == loc) {
             grid.add_item({app.displayName, app.iconColor, app.icon,
                            [&nav, &app]() {
                             i2cdev::I2CDevManager::set_autoscan_interval(0); //if i navigate away from any menu, turn off autoscan
-                            nav.push_view(std::unique_ptr<View>(app.viewFactory->produce(nav))); }},
+                            nav.push_view(app.viewFactory(nav)); }},
                           true);
         }
     };

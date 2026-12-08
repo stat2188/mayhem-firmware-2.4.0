@@ -768,7 +768,9 @@ DroneScannerUI::DroneScannerUI(NavigationView& nav) noexcept
         // push_guard.hpp — the Settings, SWP and keypad pushes all run the
         // SAME state-preserving test so a verdict means the same thing at
         // every call site. What matters here:
-        //   STAGE 1 — one contiguous sizeof(DroneSettingsView) = 5,248 B block,
+        //   STAGE 1 — one contiguous sizeof(DroneSettingsView) = 4,468 B block
+        //             (gdb sizeof after the RAM audit removed the 400 B
+        //             original_config_ snapshot and the 384 B settings_ copy),
         //             tested with the exact first-fit walk + chCoreAlloc
         //             fallback operator new will run (chheap.c:132). NULL ⇒
         //             chDbgPanic("Out of Memory") is GUARANTEED.
@@ -855,7 +857,8 @@ DroneScannerUI::DroneScannerUI(NavigationView& nav) noexcept
         // TWO-STAGE FEASIBILITY PROBE (push_guard.hpp) — this push was the
         // ONLY unguarded one of the three: `nav_.push<DroneSweepView>` reached
         // operator new directly, and a NULL there is a GUARANTEED
-        // chDbgPanic("Out of Memory"). STAGE 1 covers the 2,712 B view block;
+        // chDbgPanic("Out of Memory"). STAGE 1 covers the 2,704 B view block
+        // (gdb sizeof);
         // STAGE 2 covers the constructor's two children_ vectors (≈19 widgets
         // in SweepWindowView + ≈8 in DroneSweepView) and the OptionsField
         // option vector — 512 B.

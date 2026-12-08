@@ -366,11 +366,11 @@ DroneSettingsView::DroneSettingsView(NavigationView& nav, const ScanConfig& conf
     , nav_(nav)
     , scanner_ptr_(scanner_ptr)
     , display_ptr_(display)
-    , original_config_(config)
-    , settings_()
+    , settings_(g_workspace_settings)
     , settings_dirty_(false) {
 
-    // Extract current scanner config into settings struct
+    // Extract current scanner config into the settings struct (aliases the
+    // file-scope g_workspace_settings — see the member declaration).
     SettingsFileManager::extract_from_config(config, settings_);
 
     add_children({
@@ -813,11 +813,13 @@ bool DroneSettingsView::commit_to_scanner() noexcept {
         }
     }
 
-    // Step 2: rebuild from the ctor snapshot + user edits, then push.
-    // apply_to_config() copies the (now-fresh) sweep fields from settings_
-    // into g_workspace_cfg, so the scanner receives the correct sweep
-    // config via set_config(). Validation failure keeps the old config.
-    g_workspace_cfg = original_config_;
+    // Step 2: rebuild on the LIVE config (Step 1 just re-read it from the
+    // scanner) + user edits, then push. apply_to_config() copies the
+    // (now-fresh) sweep fields from settings_ into g_workspace_cfg, so the
+    // scanner receives the correct sweep config via set_config(). Validation
+    // failure keeps the old config. (Was: `g_workspace_cfg = original_config_`
+    // — a 400 B ctor snapshot; while this view is open nothing can mutate the
+    // scanner config, so the live re-read is equivalent and 400 B cheaper.)
     SettingsFileManager::apply_to_config(settings_, g_workspace_cfg);
     return scanner_ptr_->set_config(g_workspace_cfg) == ErrorCode::SUCCESS;
 }

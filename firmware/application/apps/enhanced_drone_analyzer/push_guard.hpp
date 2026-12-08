@@ -90,7 +90,8 @@ struct PushBudget {
 /// DroneSettingsView ctor: `View::children_` = one exact 192 B insert of 48
 /// pointers (ui_widget.cpp:275) + the transient 52 B path std::string from
 /// SettingsFileManager::load() + 8 B block headers ≈ 244 B, rounded to 384 B.
-/// STAGE 1 already covers the 5,248 B view block.
+/// STAGE 1 already covers the 4,468 B view block (gdb sizeof, RAM audit: the
+/// 400 B original_config_ snapshot and the 384 B settings_ copy were removed).
 constexpr uint32_t SETTINGS_PUSH_CTOR_BUDGET_BYTES = 384;
 
 /// DroneSweepView ctor: two `children_` vectors (DroneSweepView ≈ 8 children
@@ -100,9 +101,17 @@ constexpr uint32_t SETTINGS_PUSH_CTOR_BUDGET_BYTES = 384;
 /// growth-step of headroom.
 constexpr uint32_t SWEEP_PUSH_CTOR_BUDGET_BYTES = 512;
 
-/// FrequencyKeypadView ctor: one `children_` vector (~20 widgets ≈ 136 B) plus
-/// the digit-button std::string captions that miss SSO. 256 B.
-constexpr uint32_t KEYPAD_PUSH_CTOR_BUDGET_BYTES = 256;
+/// SweepKeypadView ctor (drone_analyzer::SweepKeypadView, sweep_keypad.hpp):
+/// the view owns NO children and NO std::string ⇒ ctor heap is 0 B. What the
+/// push still adds on top of stage 1 is `NavigationView::view_stack` growth:
+/// emplace_back of a ViewState (gdb sizeof = 20 B: unique_ptr 4 + std::function
+/// 16) may reallocate the vector, and libstdc++ doubles capacity ⇒ worst step
+/// is 8 × 20 = 160 B payload + 8 B heap header = 168 B contiguous. 192 B
+/// covers it with headroom. (This budget used to be 256 B for
+/// ui::FrequencyKeypadView — 20 child widgets + captions; the replacement
+/// keypad is 72 B of view and 0 B of ctor heap, so the guard now lets it
+/// through in states where the old 2,864 B block was refused.)
+constexpr uint32_t KEYPAD_PUSH_CTOR_BUDGET_BYTES = 192;
 
 /// FileLoadView ctor: `file_types` is a `const std::vector<file_assoc_t>`
 /// initialized inline in the class (ui_fileman.hpp:78) — one payload block
@@ -128,8 +137,12 @@ constexpr PushBudget push_budget_for(const uint32_t reserve_bytes) noexcept {
 /**
  * @brief Run the two-stage probe and return the verdict.
  * @param budget view block + ctor reserve to test
- * @param[out] free_bytes optional: stage-2 remaining bytes (0 when stage 1
- *             failed) so the caller can print real numbers
+ * @param[out] free_bytes optional: total free bytes (fragments + core bump)
+ *             — stage-2 value measured with the view block held, or the
+ *             stage-1 value measured with nothing held when the contiguous
+ *             block was missing (0 is written only if the query itself
+ *             fails) so the caller can print real numbers in BOTH refusal
+ *             branches
  * @return Feasible ⇒ `nav.push<>()` can be executed; anything else ⇒ the push
  *         would reach `operator new` and panic, so the caller MUST refuse.
  * @note State-preserving: the stage-1 block is freed before returning, so the
@@ -148,6 +161,16 @@ inline PushVerdict probe_push_feasible(const PushBudget& budget,
     // ---- STAGE 1: exactly what operator new will do (chheap.c:132) ----
     void* const probe_block = chHeapAlloc(nullptr, budget.view_bytes);
     if (probe_block == nullptr) {
+        // Report the arena's TOTAL free even on a stage-1 refusal: the alert
+        // then distinguishes "arena drained" (free ≈ 0) from "arena
+        // fragmented" (free ≫ view_bytes but no single block of that size) —
+        // those two MEM! causes need opposite fixes. Measured WITHOUT any
+        // block held, i.e. in exactly the state the failed `new` saw.
+        size_t frag_free = 0;
+        (void)chHeapStatus(nullptr, &frag_free);
+        if (free_bytes != nullptr) {
+            *free_bytes = static_cast<uint32_t>(frag_free + chCoreStatus());
+        }
         return PushVerdict::NoContiguousBlock;
     }
 
@@ -188,20 +211,29 @@ inline const char* push_verdict_short(const PushVerdict v) noexcept {
  * @param cap capacity of @p buf
  * @param v verdict from probe_push_feasible()
  * @param budget budget that was probed
- * @param free_bytes value written by probe_push_feasible()
+ * @param free_bytes value written by probe_push_feasible(); for
+ *        NoContiguousBlock pass the TOTAL free (fragments + core bump) so the
+ *        stage-1 refusal also says how much room there actually is — a
+ *        "no 4468B block" line alone cannot distinguish "arena empty" from
+ *        "arena full of 500B holes" (the two need opposite fixes).
  * @return length that was written (snprintf convention, may exceed @p cap)
  * @note Stack: only `snprintf`'s own frame (~150 B newlib-nano) — no VLA, no
  *       local array: the buffer belongs to the caller so the 512 B budget is
  *       spent exactly once, at the call site that already owns a `char[40]`.
  * @note Heap: 0 B.
+ * @note The uint32_t args are cast to `unsigned`: on this toolchain
+ *       uint32_t is `unsigned long`, and `-Wformat` flags `%u` against it
+ *       (the format warnings this replaced).
  */
 inline size_t push_verdict_detail(char* const buf, const size_t cap,
                                   const PushVerdict v, const PushBudget& budget,
                                   const uint32_t free_bytes) noexcept {
+    const unsigned need = static_cast<unsigned>(budget.view_bytes);
+    const unsigned have = static_cast<unsigned>(free_bytes);
+    const unsigned reserve = static_cast<unsigned>(budget.reserve_bytes);
     const int written = (v == PushVerdict::NoContiguousBlock)
-        ? std::snprintf(buf, cap, "MEM! no %uB block", budget.view_bytes)
-        : std::snprintf(buf, cap, "MEM! free=%u need=%u",
-                        free_bytes, budget.reserve_bytes);
+        ? std::snprintf(buf, cap, "MEM! no %uB blk, free=%u", need, have)
+        : std::snprintf(buf, cap, "MEM! free=%u need=%u", have, reserve);
     return (written < 0) ? 0U : static_cast<size_t>(written);
 }
 

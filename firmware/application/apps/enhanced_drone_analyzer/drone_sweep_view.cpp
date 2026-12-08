@@ -8,6 +8,7 @@
 #include "constants.hpp"
 #include "range_names.hpp"
 #include "sweep_presets.hpp"
+#include "sweep_keypad.hpp"
 #include "ui_receiver.hpp"
 #include "file.hpp"
 #include "file_path.hpp"
@@ -236,26 +237,31 @@ static SweepFieldID end_field_id(uint8_t w) noexcept {
 // ============================================================================
 // Helper: open frequency keypad with nav.push() — returns to sweep view on Done
 // ============================================================================
-// OOM GUARD (RAM audit): nav.push<FrequencyKeypadView>() bottoms out in
+// OOM GUARD (RAM audit): nav.push<SweepKeypadView>() bottoms out in
 // `operator new` → chHeapAlloc → on failure chDbgPanic("Out of Memory"). This
 // is the "клавиатура во вкладке SWP не вызывается" failure mode: the push is
-// the FIRST 2,864 B contiguous request made while DroneScannerUI (7,888 B)
-// AND DroneSweepView (2,712 B) are already on the nav stack, so it is the
-// allocation that first hits the ceiling of the 28,224 B arena. The probe in
-// push_guard.hpp runs FIRST — before spectrum_streaming_stop() — so a refusal
-// leaves the sweep view exactly as it was and reports through
-// SweepWindowView::show_mem_alert() (the button-level alerts are not reachable
-// from this free function).
+// made while DroneScannerUI (7,888 B, gdb sizeof) AND DroneSweepView (2,704 B)
+// are already on the nav stack, so it competes for the same 28,264 B arena
+// (§18 of the EDA README). The probe in push_guard.hpp runs FIRST — before
+// spectrum_streaming_stop() — so a refusal leaves the sweep view exactly as it
+// was and reports through SweepWindowView::show_mem_alert() (the button-level
+// alerts are not reachable from this free function).
+//
+// COMPACT KEYPAD (this commit): the push target was ui::FrequencyKeypadView —
+// 2,864 B (gdb sizeof) of which 2,400 B are 20 embedded ui::Button objects.
+// It is replaced by drone_analyzer::SweepKeypadView (sweep_keypad.hpp, 72 B,
+// self-drawn keys, 0 B ctor heap): −2,792 B of contiguous stage-1 demand per
+// push, the single largest headroom win on this path. Value semantics are
+// identical to the original default "Done MHz" button (mhz × 1e6 + sub × 100 Hz).
 //
 // ZERO-HEAP CLOSURE CONTRACT (verified against GCC 9.2.1 bits/std_function.h):
 // std::function's inline storage on ARM32 is _M_max_size = sizeof(_Nocopy_types)
 // = 8 B. Any closure larger than 8 B falls back to operator new → chHeapAlloc
-// (common/chibios_cpp.cpp) — one allocation per keypad open, and the exact
-// allocation that starved the SWP-tab keypad before the RangeNameSelector
-// commit (23bc0a40). The closure below captures {SweepFieldID (1 B),
-// SweepWindowView* (4 B)} = 8 B, alignment 4 → stored locally, zero heap.
-// All per-field work (target widget lookup, window-bound clamp, config mirror
-// write, scanner update) lives in SweepWindowView::on_freq_keypad_done().
+// (common/chibios_cpp.cpp) — one allocation per keypad open. The closure below
+// captures {SweepFieldID (1 B), SweepWindowView* (4 B)} = 8 B, alignment 4 →
+// stored locally, zero heap. All per-field work (target widget lookup,
+// window-bound clamp, config mirror write, scanner update) lives in
+// SweepWindowView::on_freq_keypad_done().
 // @return true if the keypad was pushed, false if the guard refused it.
 // @note Stack: ≤ 8 B + snprintf only inside the guard's detail path
 //       (caller-owned buffer) — well under the 512 B budget. Heap: the
@@ -266,7 +272,7 @@ static bool open_freq_keypad_push(
     FreqHz initial_hz,
     SweepWindowView& host) noexcept {
     const PushBudget budget =
-        push_budget_for<FrequencyKeypadView>(KEYPAD_PUSH_CTOR_BUDGET_BYTES);
+        push_budget_for<SweepKeypadView>(KEYPAD_PUSH_CTOR_BUDGET_BYTES);
     uint32_t probe_free = 0;
     const PushVerdict verdict = probe_push_feasible(budget, &probe_free);
     if (verdict != PushVerdict::Feasible) {
@@ -274,7 +280,7 @@ static bool open_freq_keypad_push(
         return false;
     }
     baseband::spectrum_streaming_stop();
-    auto* new_view = nav.push<FrequencyKeypadView>(
+    auto* new_view = nav.push<SweepKeypadView>(
         static_cast<rf::Frequency>(initial_hz));
     new_view->on_changed = [field_id, &host](rf::Frequency f) {
         host.on_freq_keypad_done(field_id, f);

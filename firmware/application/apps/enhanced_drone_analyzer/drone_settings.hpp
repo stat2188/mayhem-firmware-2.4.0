@@ -199,8 +199,21 @@ private:
     DroneScanner* scanner_ptr_;
     DroneDisplay* display_ptr_;
 
-    ScanConfig original_config_;
-    SettingsStruct settings_;
+    // RAM AUDIT (−780 B of heap): the view no longer owns a 400 B
+    // ScanConfig snapshot (original_config_) nor a 384 B SettingsStruct copy.
+    //  - commit_to_scanner() now rebuilds on the LIVE scanner config (re-read
+    //    in Step 1); while this view is open nothing else can mutate it
+    //    (scanner thread stopped, SWP/keypad unreachable), so live == the old
+    //    ctor snapshot, and the Step-1 stash already re-covers every sweep
+    //    field the SWP view could have changed.
+    //  - settings_ aliases the EXISTING file-scope g_workspace_settings
+    //    (drone_scanner_ui.cpp:52, UI-thread only by contract) instead of
+    //    duplicating it: same load/extract/save sequence, 0 B of new BSS.
+    //    Side effect (bug fix): Settings edits to volume/visibility flags now
+    //    reach the SD card through the SWP save flow too — previously that
+    //    flow extracted into the untouched boot-loaded global and re-wrote
+    //    stale values.
+    SettingsStruct& settings_;
     bool settings_dirty_;
 
     // Last detection gate (Sens) in dBm seen by normalize_threat_ladder().
@@ -226,7 +239,8 @@ private:
      *       silently discarded and every shape filter appeared dead.
      * @note Sweep-field stash mirrors the historical SAVE dance: SWP view may
      *       have changed sweep fields after this view's ctor snapshot
-     *       (original_config_), so live values are re-read first.
+     *       (the stash re-reads the LIVE scanner config first), and
+     *       apply_to_config() writes them back on top of it.
      * Stack: ~48 bytes (stash writes hit settings_ directly, no temporaries).
      */
     [[nodiscard]] bool commit_to_scanner() noexcept;
