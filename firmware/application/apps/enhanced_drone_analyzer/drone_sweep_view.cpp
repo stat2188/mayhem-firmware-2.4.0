@@ -249,10 +249,14 @@ static SweepFieldID end_field_id(uint8_t w) noexcept {
 //
 // COMPACT KEYPAD (this commit): the push target was ui::FrequencyKeypadView —
 // 2,864 B (gdb sizeof) of which 2,400 B are 20 embedded ui::Button objects.
-// It is replaced by drone_analyzer::SweepKeypadView (sweep_keypad.hpp, 72 B,
-// self-drawn keys, 0 B ctor heap): −2,792 B of contiguous stage-1 demand per
-// push, the single largest headroom win on this path. Value semantics are
-// identical to the original default "Done MHz" button (mhz × 1e6 + sub × 100 Hz).
+// It is replaced by drone_analyzer::SweepKeypadView (sweep_keypad.hpp, 612 B
+// gdb sizeof: 15 embedded SweepKeyCell children + field state, 72 B ctor heap
+// for its children_ vector): −2,252 B of contiguous stage-1 demand per push,
+// the single largest headroom win on this path. The cells keep the ORIGINAL
+// input mechanism (focus() → focusable child, events bubble child → view),
+// so input no longer depends on focus landing on the view itself. Value
+// semantics are identical to the original default "Done MHz" button
+// (mhz × 1e6 + sub × 100 Hz).
 //
 // ZERO-HEAP CLOSURE CONTRACT (verified against GCC 9.2.1 bits/std_function.h):
 // std::function's inline storage on ARM32 is _M_max_size = sizeof(_Nocopy_types)

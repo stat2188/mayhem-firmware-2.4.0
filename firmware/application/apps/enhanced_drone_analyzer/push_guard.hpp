@@ -102,16 +102,17 @@ constexpr uint32_t SETTINGS_PUSH_CTOR_BUDGET_BYTES = 384;
 constexpr uint32_t SWEEP_PUSH_CTOR_BUDGET_BYTES = 512;
 
 /// SweepKeypadView ctor (drone_analyzer::SweepKeypadView, sweep_keypad.hpp):
-/// the view owns NO children and NO std::string ⇒ ctor heap is 0 B. What the
-/// push still adds on top of stage 1 is `NavigationView::view_stack` growth:
-/// emplace_back of a ViewState (gdb sizeof = 20 B: unique_ptr 4 + std::function
-/// 16) may reallocate the vector, and libstdc++ doubles capacity ⇒ worst step
-/// is 8 × 20 = 160 B payload + 8 B heap header = 168 B contiguous. 192 B
-/// covers it with headroom. (This budget used to be 256 B for
+/// v2 embeds 15 SweepKeyCell children, so the ctor heap is the view's
+/// `children_` vector: 15 × 4 B, libstdc++ doubles capacity ⇒ 16 × 4 = 64 B
+/// payload + 8 B heap header = 72 B. On top of that the push itself grows
+/// `NavigationView::view_stack` (emplace_back of a ViewState, gdb sizeof
+/// 20 B: unique_ptr 4 + std::function 16): depth 3 → capacity 4 → 8 ⇒
+/// 8 × 20 = 160 B + 8 B header = 168 B worst step. 72 + 168 = 240 B; 256 B
+/// covers both with headroom. (This budget used to be 256 B for
 /// ui::FrequencyKeypadView — 20 child widgets + captions; the replacement
-/// keypad is 72 B of view and 0 B of ctor heap, so the guard now lets it
-/// through in states where the old 2,864 B block was refused.)
-constexpr uint32_t KEYPAD_PUSH_CTOR_BUDGET_BYTES = 192;
+/// keypad is a 612 B view block (gdb sizeof) instead of 2,864 B, so the
+/// guard now lets it through in states where the old block was refused.)
+constexpr uint32_t KEYPAD_PUSH_CTOR_BUDGET_BYTES = 256;
 
 /// FileLoadView ctor: `file_types` is a `const std::vector<file_assoc_t>`
 /// initialized inline in the class (ui_fileman.hpp:78) — one payload block
