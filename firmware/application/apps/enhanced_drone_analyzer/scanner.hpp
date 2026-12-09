@@ -2918,8 +2918,13 @@ private:
      * @param f_min, f_max       Sweep range bounds (tracking range gate).
      * @param noise_floor        25th-percentile shelf of THIS frame (Step 1).
      * @param frame_total_gain   Cached LNA+VGA(+RF amp) of THIS frame.
-     * @param any_peak_passed_shape Single-frame chain already tracked an emission
-     *        in this frame — TBD must not second-guess it.
+     * @param any_peak_passed_shape Single-frame detection SUCCEEDED in this
+     *        frame: the shape chain passed AND the LIVE shape peak cleared
+     *        the user RSSI threshold. Byte-equivalent to DB's
+     *        signal_detected, which is the only condition under which DB
+     *        suppresses TBD. A shape pass that FAILED the RSSI gate must
+     *        not set it — that peak was neither tracked nor accepted, so
+     *        the integrator keeps its weak-signal vote (parity fix).
      * @param shape_blocked_tbd  A peak cleared the Step-3 gate and failed the
      *        shape chain in this frame — the user's verdict is final.
      * @note Called on the UI thread with the scanner thread stopped (no mutex).
@@ -2942,7 +2947,17 @@ private:
      *        Mahalanobis gate, and drone tracking.
      * @param win_idx         Active sweep window index (0-3)
      * @param peak_freq       Detected peak RF frequency (Hz)
-     * @param peak_rssi       Filtered RSSI (dBm) after median filter
+     * @param peak_rssi       Value to RECORD (dBm) — the median-smoothed peak
+     *                        (clamped to ±SWEEP_MEDIAN_CLAMP_DB around the
+     *                        live measurement). Feeds statistics, threat
+     *                        classification and the Mahalanobis model ONLY.
+     * @param gate_rssi       Value to JUDGE (dBm) — the LIVE shape/TBD
+     *                        measurement, never smoothed. The user RSSI
+     *                        threshold is applied to THIS value and to
+     *                        nothing else: a smoothed number must never be
+     *                        able to drop a peak the live measurement
+     *                        admitted (audit: the old internal gate on the
+     *                        clamped value had a 6 dB dead band).
      * @param center_freq     FFT slice center frequency for Mahalanobis
      * @param f_min           Sweep range lower bound (0 = use config)
      * @param f_max           Sweep range upper bound (0 = use config)
@@ -2954,6 +2969,7 @@ private:
         uint8_t win_idx,
         FreqHz peak_freq,
         int32_t peak_rssi,
+        int32_t gate_rssi,
         FreqHz center_freq,
         FreqHz f_min,
         FreqHz f_max

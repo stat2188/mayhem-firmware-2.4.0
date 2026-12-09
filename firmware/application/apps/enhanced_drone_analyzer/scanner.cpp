@@ -912,8 +912,24 @@ ErrorCode DroneScanner::process_spectrum_message(const ChannelSpectrum& spectrum
                 // contract) and tracked a drone UNDER the detection gate.
                 // Invariant now: signal_detected ⇒ effective_rssi >= threshold.
                 // Stack: ~4 bytes (2 register locals). SRAM: 0. Flash: ~24 B.
+                // CAP ANCHOR FIX (audit): the cap was built on `rssi`, the
+                // MEDIAN-filtered frame peak, so on a rising edge (median
+                // lagging the fresh peak by more than 10 dB) it pushed
+                // effective_rssi BELOW the shape peak that had just cleared
+                // the gate — tracker, rssi_detector_ and Step 15 all
+                // recorded a value this frame never measured, while
+                // signal_detected stayed true on the live number. `raw_rssi`
+                // is the UN-filtered frame peak from extract_rssi(), taken
+                // over the SAME cell set as the shape chain (FFT_EDGE_SKIP +
+                // DC gap) through the SAME spectrum_value_to_dbm(), so
+                // raw_rssi >= spectrum_rssi by construction: the cap becomes
+                // a true conversion-outlier guard (inert today, binding only
+                // if that cell-set parity is ever broken) instead of a
+                // second, silent down-quantizer. The rssi_threshold floor
+                // below stays as defense-in-depth. Stack: 0 (live local).
+                // Flash: 0.
                 constexpr int32_t SHAPE_RSSI_MAX_EXCESS_DB = 10;
-                const int32_t excess_cap = rssi + SHAPE_RSSI_MAX_EXCESS_DB;
+                const int32_t excess_cap = raw_rssi + SHAPE_RSSI_MAX_EXCESS_DB;
                 if (spectrum_rssi <= excess_cap) {
                     effective_rssi = spectrum_rssi;
                 } else {
@@ -3594,8 +3610,9 @@ bool DroneScanner::apply_shape_filters(
     // either the numerator or the denominator (an unarmed step votes for
     // nobody — exactly as its legacy `if` never executed).
     // The old predicate (`> 50`) armed the whole D5 dead-band 51..100 — a
-    // range that can NEVER reject (avg includes the peak ⇒ sharpness >= 100
-    // every frame, see SHARPNESS_NOOP_CEILING) yet cast an ALWAYS-PASS vote.
+    // range that can NEVER reject (the Step 7 numerator is the band maximum
+    // band_max ⇒ sharpness >= 100 every frame, see SHARPNESS_NOOP_CEILING)
+    // yet cast an ALWAYS-PASS vote.
     // Under "Shape score" (Sens ON) that phantom vote diluted every REAL
     // dissent to a tie: {Sharp(pass, inert), Flat(fail)} = 50/50, and a tie
     // PASSES at the then-default threshold 50 — enabling Flat could never reject
@@ -3608,10 +3625,15 @@ bool DroneScanner::apply_shape_filters(
     // (matches every other Sens step's w = 0 abstention).
     // Sens OFF VERDICT-IDENTITY PROOF: at w2 = 10000 the eased limit is the
     // raw user value; for user <= 100 Step 7's early-return could never
-    // fire (ok was unconditionally true — peak bin guarantees margin_count
-    // >= 1 and avg <= peak), so skipping the step changes no accept/reject
-    // — it only removes the phantom score vote and skips the fused-loop
-    // work (a small CPU win at defaults). user > 100: armed, unchanged.
+    // fire (ok was unconditionally true — margin_count >= 1 whenever the
+    // band holds a bin above the shelf, and avg <= band_max - noise_floor
+    // by construction of the band_max numerator), so skipping the step
+    // changes no accept/reject — it only removes the phantom score vote and
+    // skips the fused-loop work (a small CPU win at defaults). user > 100:
+    // armed, unchanged. NOTE: with the OLD raw-peak numerator this proof
+    // silently assumed `data` == raw spectrum; under the default envelope
+    // it held only for single-peak frames (see the D5-DOMAIN FIX at the
+    // judgment site).
     // Field floor 50 stays the UI OFF sentinel (50..100 all abstain).
     // A-1 CROSS-REF (raw fallback below): abstention here is SAFE only
     // because the fallback re-admits the raw gate set whenever easing
@@ -3966,6 +3988,11 @@ bool DroneScanner::apply_shape_filters(
     // Stack: ~28 bytes. SRAM: 0. No division, no FP, one read per bin.
     int32_t margin_sum = 0;
     size_t margin_count = 0;
+    // Maximum raw bin value among the bins that entered margin_sum — the
+    // SAME-domain numerator for Step 7 (audit D5-domain fix). Gated by
+    // run_sharp exactly like margin_sum, so an unarmed Step 7 leaves it 0
+    // and never reads it. uint8 is enough: `data` is a 0..255 bin buffer.
+    uint8_t band_max = 0;
     size_t high_power_count = 0;
     size_t extra_runs = 0;
     size_t extra_widest = 0;
@@ -3998,6 +4025,7 @@ bool DroneScanner::apply_shape_filters(
             if (run_sharp && v > noise_floor) {
                 margin_sum += static_cast<int32_t>(v) - static_cast<int32_t>(noise_floor);
                 ++margin_count;
+                if (v > band_max) band_max = v;  // same-domain numerator (Step 7)
             }
 
             if (run_valley) {
@@ -4053,12 +4081,22 @@ bool DroneScanner::apply_shape_filters(
     // at low SNR noise bins inflate avg_margin, so the LIMIT eases with w²
     // toward the documented no-op (100) instead of switching the step off —
     // marginal peaks keep a gentle shape check, strong peaks the full value.
-    // MATH DEAD-BAND (audit D5, documented in constants.hpp): avg_margin is
-    // computed over [left..right] which INCLUDES the peak bin, so
-    // avg_margin <= peak_margin and sharpness >= 100 for EVERY frame —
-    // thresholds 51..100 can never reject anything (100 is the documented
-    // no-op default); effective filtering starts at 101. No comparison
-    // change can fix this (the peak is the range maximum by construction).
+    // MATH DEAD-BAND (audit D5, documented in constants.hpp): the Step 7
+    // numerator is band_max — the maximum of exactly the bins that fed
+    // margin_sum — so avg_margin <= band_max - noise_floor by construction
+    // and sharpness >= 100 for EVERY frame and EVERY buffer: thresholds
+    // 51..100 can never reject anything (100 is the documented no-op
+    // default); effective filtering starts at 101.
+    // D5-DOMAIN FIX: the numerator used to be peak_margin — the RAW peak —
+    // while avg_margin reads `data`, which is the spatial ENVELOPE by
+    // default (env[i] >= raw[i], spectrum_envelope.hpp). On a multi-peak
+    // frame the envelope can lift the band average above the raw local
+    // peak, so sharpness dipped below 100 and both this dead-band proof
+    // and the Sens-OFF VERDICT-IDENTITY proof in the arming comment above
+    // stopped holding: the same frame then judged differently with the
+    // envelope ON and OFF. Measuring both terms in `data` restores the
+    // invariant; for a single emitter in the raw domain band_max ==
+    // raw_peak, so the common case is unchanged. Stack: ~4 B (register).
     // D-ARM (2026-10): because the dead-band is unfalsifiable, arming now
     // treats it as ABSTENTION (run_sharp false ⇒ this block never
     // runs, no sim_pass bit, no score seat) instead of a mandatory
@@ -4069,8 +4107,13 @@ bool DroneScanner::apply_shape_filters(
             (margin_count > 0) ? (margin_sum / static_cast<int32_t>(margin_count)) : 0;
         // avg_margin <= 0 (count == 0) is a REJECT in legacy, not an abstain —
         // preserved verbatim so the dead-band semantics cannot drift.
+        // band_margin is the SAME-domain numerator (see band_max above): it
+        // is >= 1 whenever margin_count > 0, and the && short-circuit keeps
+        // the division in `ok` unreachable when the count is 0.
+        const int32_t band_margin =
+            static_cast<int32_t>(band_max) - static_cast<int32_t>(noise_floor);
         const bool ok = (avg_margin > 0) &&
-            ((static_cast<int32_t>(peak_margin) * 100) / avg_margin >=
+            ((band_margin * 100) / avg_margin >=
              eased_sharpness_limit(config_.spectrum_peak_sharpness, w2_eff));
         // Shared author (eased_sharpness_limit): the Step-13
         // EFFECTIVE-ARMING test consumes the SAME formula (audit M3 rev. 2).
@@ -4585,12 +4628,23 @@ void DroneScanner::apply_sweep_tracking(
     uint8_t win_idx,
     FreqHz peak_freq,
     int32_t peak_rssi,
+    int32_t gate_rssi,
     FreqHz center_freq,
     FreqHz f_min,
     FreqHz f_max
 ) noexcept {
+    // SINGLE RSSI GATE (audit fix): the user threshold judges the LIVE
+    // measurement (gate_rssi) — never peak_rssi, which may be the
+    // median-smoothed value. Judging the smoothed number here was a SECOND
+    // threshold on top of the caller's live one, with a provable dead band:
+    // peak_rssi = clamp(median, live-6, live+6) <= threshold requires only
+    // median <= threshold while live sits in (threshold, threshold+6], so a
+    // peak the live gate admitted was dropped silently — and by then the
+    // frame's TBD was already blacklisted. Persistence across visits is
+    // owned by confirm_count + visit debounce below and by the Mahalanobis
+    // gate, not by re-testing a smoothed value. Stack: 0 (register compare).
     const int32_t cfg_rssi_thresh = config_.rssi_threshold_dbm;
-    if (peak_rssi <= cfg_rssi_thresh) return;
+    if (gate_rssi <= cfg_rssi_thresh) return;
 
     // Range check — prevent false positives outside sweep boundaries
     const FreqHz range_min = (f_min != 0) ? f_min : config_.sweep_start_freq;
@@ -4716,6 +4770,18 @@ void DroneScanner::apply_sweep_tracking(
 
     // Mahalanobis gate
     bool mahalanobis_rejected = false;
+    // ESCALATION-PENDING OBSERVE (audit fix): set ONLY when the sample was
+    // rejected while waiting for the K-consecutive escalation evidence (the
+    // esc_count branch below). Such a sample IS a sighting of this track —
+    // it matched inside the merge radius and classifies HIGHER — so it must
+    // refresh history/last_seen the way Step 15 refreshes the samples IT
+    // rejects, while still staying out of the Mahalanobis model. Deliberately
+    // NOT set for the non-escalating-outlier rejection: there we are not
+    // confident the sample belongs to this emitter. Stack: 1 byte.
+    bool mahalanobis_wait = false;
+    // Matched-track index hoisted out of the mahalanobis_enabled block so the
+    // observe-only branch below can reach it. SIZE_MAX = no match.
+    size_t mahalanobis_drone_idx = SIZE_MAX;
     bool drone_created_here = false;
     // Step 14 (README §14 chain): Mahalanobis tracking post-filter — SWEEP only.
     if (config_.mahalanobis_enabled) {
@@ -4729,6 +4795,7 @@ void DroneScanner::apply_sweep_tracking(
         if (match.has_value()) {
             drone_idx = match.value();
             drone_found = true;
+            mahalanobis_drone_idx = drone_idx;
         }
 
         if (drone_found) {
@@ -4785,6 +4852,7 @@ void DroneScanner::apply_sweep_tracking(
                             stats, peak_rssi, center_freq, peak_freq);
                     } else {
                         mahalanobis_rejected = true;  // wait for a consecutive escalation
+                        mahalanobis_wait = true;      // ...but observe it anyway (below)
                     }
                 } else {
                     esc_count = 0;  // non-escalating outlier — not evidence
@@ -4841,6 +4909,21 @@ void DroneScanner::apply_sweep_tracking(
             tracked_drones_[drone_idx].mark_seen(chTimeNow(), peak_rssi);
             tracked_drones_[drone_idx].label_idx_ = det_label_idx;
         }
+    } else if (mahalanobis_wait && !drone_created_here &&
+               mahalanobis_drone_idx < tracked_count_) {
+        // OBSERVE-ONLY ON A PENDING-ESCALATION REJECT (audit fix): Step 15
+        // already refreshes history for the samples it rejects (see the
+        // variance gate in update_tracked_drone_internal), while Step 14
+        // used to drop the sample entirely — two adjacent post-filters of
+        // the same chain with two different policies, and a display /
+        // statistics stream that went blind exactly when the model refused
+        // the sample. observe_rssi() writes history and last_seen ONLY: it
+        // does not set rssi_increased_ and does not reset
+        // sweep_cycles_missed_, so apply_rssi_decay() keeps its full budget
+        // and the track can still age out — no zombie tracks. The
+        // Mahalanobis model itself stays untouched until the escalation
+        // fires. Stack: 0 (guard + call). Flash: ~40 B.
+        tracked_drones_[mahalanobis_drone_idx].observe_rssi(peak_rssi, chTimeNow());
     }
 
     // ALERT DEFER drain (audit D-ALERT-LOCK): update_tracked_drone_internal()
@@ -4986,7 +5069,8 @@ void DroneScanner::process_spectrum_sweep(
     // Single source of truth — no candidate is collected that Step 3 would
     // only reject, and every peak the gate admits is guaranteed the same
     // Step 4 width threshold.
-    // Default margin=20 (~4 dB above noise); SENS mode: the NOISE-ADAPTIVE
+    // Default margin=10 (~2 dB above noise; 5 units ≈ 1 dB — see
+    // DEFAULT_SPECTRUM_MARGIN); SENS mode: the NOISE-ADAPTIVE
     // gate clamp(3σ_IQR, 8, Mar) measured in update_auto_gate() below
     // (SHAPE_ADAPT_*; A-5: cap = raw Mar), never stricter than Mar.
     // RSSI-ONLY EXCEPTION (audit M2): with spectrum_detection_enabled OFF
@@ -5463,8 +5547,6 @@ void DroneScanner::process_spectrum_sweep(
                 accepted_sweep[accepted_sweep_count++] = det_extent;
             }
         }
-        any_peak_passed_shape = true;
-
         // Median filter: only for primary peak (p==0) to avoid cross-frequency
         // contamination. The WINDOW FEED moved to frame level (noise-floor
         // collection above): the filter now sees EVERY frame at this slice —
@@ -5473,26 +5555,69 @@ void DroneScanner::process_spectrum_sweep(
         // only already-accepted values (old behavior: Md+ was a no-op for
         // pass/reject in sweep).
         int32_t peak_rssi = shape_rssi;
+        // SINGLE RSSI GATE — judges the LIVE shape measurement, once.
+        if (shape_rssi <= config_.rssi_threshold_dbm) continue;
         // Audit M1 (FP gate): the user RSSI threshold must judge the LIVE
         // shape measurement. The clamped median below exists only to smooth
         // fast fading for statistics/threat — it may never carry a
         // sub-threshold peak through the gate (a decaying emitter whose
         // warm history sits above the threshold would otherwise stay
         // tracked; DB gates on the live shape peak, so this restores
-        // sweep/DB parity). apply_sweep_tracking()'s internal gate on the
-        // clamped value remains as the stricter history-side check.
-        if (shape_rssi <= config_.rssi_threshold_dbm) continue;
+        // sweep/DB parity). SINGLE-AUTHORITY FIX: the threshold now judges
+        // the LIVE value exactly once — the gate above. The clamped median
+        // is a STATISTIC: it is handed to apply_sweep_tracking() as
+        // peak_rssi (the value to RECORD), while shape_rssi travels along
+        // as gate_rssi (the value to JUDGE). The old internal re-gate on
+        // the clamped value had a provable dead band — median <= threshold
+        // AND live in (threshold, threshold+6] — so a peak the live
+        // measurement admitted was silently dropped, with TBD already
+        // blacklisted by the flag set above. Persistence across visits is
+        // owned by confirm_count + visit debounce (audit C1) and by the
+        // Mahalanobis gate, never by a second threshold on a smoothed
+        // number. Stack: 0 (no new locals here).
+        // TBD-SUPPRESSION PARITY (audit fix): this flag used to be set on the
+        // SHAPE pass alone — i.e. BEFORE the gate above — so a peak that
+        // cleared all 12 shape steps but sat at/below the user RSSI
+        // threshold blacklisted TBD for the whole frame, while DB does the
+        // opposite: DB suppresses TBD only when !signal_detected is false,
+        // and signal_detected needs BOTH the shape pass and the RSSI gate
+        // (spectrum_rssi > rssi_threshold in process_spectrum_message).
+        // Sweep therefore dropped such a peak twice over — no track AND no
+        // integration — on exactly the weak-signal band TBD exists for.
+        // Setting the flag AFTER the gate makes sweep's suppression
+        // condition byte-equivalent to DB's signal_detected. Stack: 0.
+        // Flash: 0 (one moved store).
+        any_peak_passed_shape = true;
+
         if (p == 0 && median_filter_enabled_ && rssi_median_filter_.is_warm()) {
             // Audit M1 clamp: the median smooths fast fading, but a stale
             // window (strong emitter occupied this slice earlier in the
             // pass, then vanished) must not substitute its history for the
             // CURRENT frame's validated shape RSSI — that inflated
-            // peak_rssi fed threat classification and the > threshold gate,
-            // keeping dead emitters tracked and escalating threat levels.
+            // peak_rssi fed threat classification, keeping dead emitters
+            // tracked and escalating threat levels. (The gate itself is no
+            // longer fed from this value — see the SINGLE RSSI GATE above.)
             // Clamp the median to ±SWEEP_MEDIAN_CLAMP_DB around this
             // frame's shape_rssi: normal fading (≤6 dB) is still smoothed,
             // a vanished emitter's stale median collapses onto the live
             // measurement. Stack: 0 (reuses registers). Flash: ~24 B.
+            // WHY NO shape_rssi FLOOR (audit F2-B, decided NOT to fix): the
+            // floor was considered so the recorded value could never sit
+            // below the gate that admitted it (the invariant DB states at
+            // "signal_detected ⇒ effective_rssi >= threshold"). It is
+            // unnecessary here: (1) a track is always ESTABLISHED with
+            // peak_rssi == shape_rssi (median not warm on the first four
+            // samples), so no below-gate record ever creates a track; (2)
+            // TrackedDrone::update_rssi() only ever RAISES the stored RSSI
+            // (drone_types.cpp), so a later clamped-low sample cannot drag
+            // an established track under the gate either — it is simply
+            // ignored; (3) a shape_rssi floor would delete ALL downward
+            // smoothing (recorded ∈ [live, live+6]), i.e. it would turn the
+            // median into a pure upward bias of up to 6 dB and make threat
+            // classification MORE aggressive, not more correct. Net effect
+            // of the current symmetric clamp: rising-edge recording lags DB
+            // by ≤6 dB for a few frames, then converges. Conservative, not
+            // lossy — leave it.
             int32_t median_rssi = rssi_median_filter_.get_median();
             if (median_rssi > shape_rssi + SWEEP_MEDIAN_CLAMP_DB) {
                 median_rssi = shape_rssi + SWEEP_MEDIAN_CLAMP_DB;
@@ -5505,7 +5630,7 @@ void DroneScanner::process_spectrum_sweep(
         apply_sweep_tracking(
             win_idx,
             peak_freq,
-            peak_rssi, center_freq, f_min, f_max
+            peak_rssi, shape_rssi, center_freq, f_min, f_max
         );
     }
 
@@ -5601,7 +5726,11 @@ void DroneScanner::sweep_tbd_pass(
     }
 
     const FreqHz tbd_freq = fft_bin_to_freq(center_freq, tbd_peak_bin);
-    apply_sweep_tracking(win_idx, tbd_freq, tbd_rssi, center_freq, f_min, f_max);
+    // gate_rssi == peak_rssi here: the TBD path applies no median smoothing,
+    // and the live gate in sweep_tbd_pass() already judged this exact value
+    // (tbd_rssi <= rssi_threshold_dbm) — passing it as both keeps the
+    // single-gate contract without re-testing anything.
+    apply_sweep_tracking(win_idx, tbd_freq, tbd_rssi, tbd_rssi, center_freq, f_min, f_max);
 }
 
 } // namespace drone_analyzer
