@@ -1046,7 +1046,10 @@ below matches the scanner.cpp comments 1:1 (DB executes 13→15, sweep
       phase-shifted dash so neither threshold masks the other.
 
   Step 10: Flatness
-    flatness_pct = (high_power_bins * 100) / signal_width
+    flatness_pct = (high_power_bins * 100) / effective_width
+      effective_width = signal_width минус бины DC-разрыва, если измеренная
+      полоса его пересекает (код Step 10 читает именно effective_width, а не
+      «сырой» signal_width; без DC-разрыва в полосе значения совпадают)
     Must be below spectrum_flatness (default 25 = ARMED, strict —
       flatness_pct > 25 rejects: blunt-top FPV 40-70% AND WiFi/BT 50-80%
       die on strong peaks; weak peaks / narrow signals skip the check)
@@ -1253,13 +1256,18 @@ below matches the scanner.cpp comments 1:1 (DB executes 13→15, sweep
     ПАРАДИКС ВОЗДЕРЖАНИЙ В Step 9 (два вида, это НЕ ошибка):
       (a) very_strong → valley_outer == false → шаг НЕВООРУЖЁН: не входит
           ни в знаменатель, ни в числитель — полностью нейтрально.
-      (b) has_secondary_peak → вооружён, хребты ПОСЧИТАНЫ, но вето снято
-          намеренно. Бит попадает ОДНОВРЕМЕННО в sim_armed и sim_pass, то
-          есть считается СОГЛАСИЕМ и тянет score ВВЕРХ.
+      (b) has_secondary_peak → хребты ПОСЧИТАНЫ, но сиденье долины при этом
+          СНИМАЕТСЯ с обоих множеств (вето снимается НЕ как прощение):
+          verdict.sim_armed &= ~SHAPE_BIT_VALLEY, и sim_pass не ставится
+          (правка M2, scanner.cpp / Step 9).
       (b) — не случайность: dual-peak skip это ПОЗИТИВНАЯ идентификация FPV
       (ровно один узкий дополнительительный хребет с реальной впадиной =
-      видео + звуковая несущая), поэтому молчание долины — улика ЗА
-      кандидата. Это зеркалит legacy, где skip трактуется как pass.
+      видео + звуковая несущая), поэтому молчание долины — отказ от ГОЛОСА,
+      а не улика ЗА кандидата: решение остаётся за Sharp/Flat/Sym. Legacy
+      трактовал skip как pass; M2 оставил нейтральность, но убрал
+      «прощающий» голос, который при score >= 50 мог замаскировать
+      несогласие другого similarity-шага (см. комментарий над
+      if (has_secondary_peak) в scanner.cpp).
 
   Влияние на Step 13: кандидат, принятый по SCORE с одним разошедшимся
   shape-фильтром (similarity_pct < 100), НЕ считается «цепочка полностью
@@ -1623,45 +1631,44 @@ Build:
   cmake --build . --target firmware
 
 Test:
-  # Build test executable
-  cmake --build . --target enhanced_drone_analyzer_test
+  # Host-side unit tests — NO ARM toolchain, NO ChibiOS on this path
+  cd firmware/test/enhanced_drone_analyzer
+  mkdir -p build
+  g++ -std=c++17 -O2 -Wall -Wextra -I../include \
+      -I../../application/apps/enhanced_drone_analyzer \
+      main.cpp test_shape_filters_phase_a.cpp \
+      -o build/enhanced_drone_analyzer_test
+  ./build/enhanced_drone_analyzer_test
 
-  # Run tests
-  cd build
-  ctest --output-on-failure
+  # The same file is also compiled into the ctest suite:
+  #   cmake --build . --target build_tests && ctest --output-on-failure
+  # and by .github/workflows/enhanced_drone_analyzer.yml (jobs host_build
+  # and unit_tests), which run it on every push.
 
-  # Run specific test
-  ./firmware/test/enhanced_drone_analyzer/enhanced_drone_analyzer_test
+  # Firmware (target) build: cmake --build . --target firmware
 
-Test Coverage (4 test files):
-  test_database_parser.cpp (842 lines):
-    - safe_strlen, safe_strcpy, skip_whitespace
-    - parse_uint64, freqman/CSV format parsing
-    - Auto-detection, comment skipping
-    - Edge cases: null pointers, small buffers, overflow
-
-  test_settings_persistence.cpp (982 lines):
-    - strnlen_wrapper, safe_strcpy
-    - safe_str_to_uint64/int64/bool
-    - dispatch_by_type for all setting types
-    - serialize_setting for all types
-
-  test_stack_usage.cpp (730 lines):
-    - Validates struct sizes (TrackedDrone, SettingsStruct)
-    - Validates buffer sizes (parser buffers, signal processing)
-    - Validates UI component sizes
-    - Validates total RAM < 128KB
-
-  test_shape_filters_phase_a.cpp (480 lines, 21 TEST_CASEs; host-clean:
+Test Coverage (1 of 4 test files present in this tree):
+  test_shape_filters_phase_a.cpp (29 TEST_CASEs, 226 assertions; host-clean:
   constants.hpp + shape_gate_logic.hpp only — no scanner.cpp/ch.h):
-    - A-1 similarity ratio + shared raw_fallback_engages() decision
-    - A-2/F2 extent caps (DB 110 vs sweep 114) + Step-13 MaxW arming
+    - A-1 similarity group + shared raw_fallback_engages() decision
     - A-3 wide-fragment flatness waiver (shared flatness_structural())
     - A-5 3σ IQR auto-gate clamp (shared auto_gate_from_iqr())
+    - Step 7 eased sharpness: dead-band 51..100, monotonicity, no-op ceiling
+    - D5 DOMAIN CONTRACT: why the Step-7 numerator must be measured in the
+      SAME buffer as margin_sum (same-domain ⇒ sharpness >= 100 always;
+      raw-peak numerator ⇒ provable counterexample below 100)
     - F1 eased-flat abstention band w ∈ {0,5,10}, re-arm at w = 15
     - F1+ FLAT_WIDE_BAR_PCT judgment cap (mid-band FP hole; byte-identity
       at w2 = 10000; arming stays uncapped)
+    - Step 9 valley (MAX polarity) / Step 11 symmetry (MIN polarity) easing
+    - Step 3 shape_adapt_weight ramp and saturation
     - Wired in BOTH paths: ctest (build_tests) and the workflow g++ line
+
+  NOT PRESENT in this tree (documented here historically — restore each one
+  together with its file before re-adding it to the workflow compile line):
+    test_database_parser.cpp (842 lines)   — freqman/CSV parsing, safe_str*
+    test_settings_persistence.cpp (982 lines) — setting (de)serialization
+    test_stack_usage.cpp (730 lines)       — struct/buffer/RAM size budgets
 
 Code Quality:
   ./format-code.sh          — clang-format-18

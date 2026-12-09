@@ -105,7 +105,14 @@ public:
     }
 
     /**
-     * @brief Reset to initial state (call on frequency change).
+     * @brief Reset to initial state.
+     * @note NOT CALLED anywhere in the app — and deliberately so: the
+     *       adaptation is bounded by a ±0.4 dB ratchet (see update() above),
+     *       so carrying it across a frequency hop only re-uses a threshold
+     *       already learned from real noise at the SAME sensitivity, while
+     *       resetting on every hop would re-introduce a cold-start window
+     *       (defaults only) at each retune. If a future caller needs a clean
+     *       slate after a gain/hardware change, call this explicitly.
      */
     void reset() noexcept {
         history_.fill(0);

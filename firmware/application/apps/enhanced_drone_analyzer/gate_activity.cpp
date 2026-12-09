@@ -89,8 +89,12 @@ constexpr uint8_t VALLEY_PROBE_BINS = 6;
  *             entry gate UP by (Sens−75)/2 (shape_gate_margin()), so a
  *             candidate whose raw margin sits in [raw, raw+scaling) is
  *             REJECTED by the detector but judged here against the raw
- *             value. Close it by populating overlay.margin_gate with
- *             shape_gate_margin_try() instead of config_.spectrum_margin.
+ *             value. CLOSED (drone_scanner_ui.cpp build_gate_overlay):
+ *             overlay.margin_gate is populated from shape_gate_margin_try()
+ *             (the detector's EFFECTIVE margin), falling back to the raw
+ *             config value ONLY on mutex contention — a rare, bounded
+ *             window in which this mirror can still read looser than the
+ *             detector (documented residual, not a silent hole).
  *         (2) Arming / abstention predicates (run_sharp, run_valley,
  *             run_flat, very_strong, dual-peak skip, A-1 raw fallback) are
  *             not mirrored — a step the detector would have skipped is judged
