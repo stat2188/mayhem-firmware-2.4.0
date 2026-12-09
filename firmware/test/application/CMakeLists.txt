@@ -45,6 +45,10 @@ add_executable(application_test EXCLUDE_FROM_ALL
 	${PROJECT_SOURCE_DIR}/test_string_format.cpp
 	${PROJECT_SOURCE_DIR}/test_utility.cpp
 
+	# Phase-A shape-gate logic (host-clean: constants.hpp + shape_gate_logic.hpp
+	# only, no ch.h). Same file the enhanced_drone_analyzer workflow compiles.
+	${PROJECT_SOURCE_DIR}/../enhanced_drone_analyzer/test_shape_filters_phase_a.cpp
+
 	${PROJECT_SOURCE_DIR}/../../application/file_reader.cpp
 	${PROJECT_SOURCE_DIR}/../../application/freqman_db.cpp
 	${PROJECT_SOURCE_DIR}/../../common/utility.cpp
@@ -69,6 +73,7 @@ target_include_directories(application_test PRIVATE
 	${CHIBIOS}/os/various
 	${FATFSINC}
 	${BASEBAND}
+	${PROJECT_SOURCE_DIR}/../../application/apps/enhanced_drone_analyzer
 )
 
 target_compile_options(application_test PRIVATE

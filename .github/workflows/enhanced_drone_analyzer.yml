@@ -712,9 +712,14 @@ jobs:
           # Note: Tests are in firmware/test/enhanced_drone_analyzer/
           # phase_a (shape gates) needs the app headers (constants.hpp /
           # shape_gate_logic.hpp) — host-clean, no ch.h on that path.
+          # RESTORED FILE LIST: test_stack_usage.cpp / test_database_parser.cpp /
+          # test_settings_persistence.cpp were referenced here but are NOT in
+          # this tree (the whole directory was absent), so the job died at `cd`.
+          # Compile only what exists; re-add the other three together with the
+          # files themselves.
           cd firmware/test/enhanced_drone_analyzer
           mkdir -p build
-          g++ -std=c++17 -O2 -Wall -Wextra -I../include -I../../application/apps/enhanced_drone_analyzer main.cpp test_stack_usage.cpp test_database_parser.cpp test_settings_persistence.cpp test_shape_filters_phase_a.cpp -o build/enhanced_drone_analyzer_test
+          g++ -std=c++17 -O2 -Wall -Wextra -I../include -I../../application/apps/enhanced_drone_analyzer main.cpp test_shape_filters_phase_a.cpp -o build/enhanced_drone_analyzer_test
 
           echo "✅ Host build check completed"
 
@@ -747,8 +752,10 @@ jobs:
           mkdir -p build
 
           # Compile enhanced_drone_analyzer_test
+          # (file list matches what is actually in the tree — see the note in
+          # the host_build job above)
           echo "Compiling enhanced_drone_analyzer_test..."
-          g++ -std=c++17 -O2 -Wall -Wextra -I../include -I../../application/apps/enhanced_drone_analyzer main.cpp test_stack_usage.cpp test_database_parser.cpp test_settings_persistence.cpp test_shape_filters_phase_a.cpp -o build/enhanced_drone_analyzer_test
+          g++ -std=c++17 -O2 -Wall -Wextra -I../include -I../../application/apps/enhanced_drone_analyzer main.cpp test_shape_filters_phase_a.cpp -o build/enhanced_drone_analyzer_test
           if [ -f build/enhanced_drone_analyzer_test ]; then
             echo "Running enhanced_drone_analyzer_test..."
             ./build/enhanced_drone_analyzer_test
