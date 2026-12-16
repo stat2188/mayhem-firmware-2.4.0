@@ -1433,7 +1433,9 @@ ErrorCode DroneScanner::process_spectrum_message(const ChannelSpectrum& spectrum
     // ---- Secondary detection tracking (multi-peak) ----
     // Track additional independent signals found in the same 20 MHz FFT frame.
     // Primary detection (index 0) was already handled above with full hysteresis,
-    // TBD, confirm count, and lock state machine.
+    // TBD, confirm count, and lock state machine. Secondaries share the frame's
+    // hysteresis bar on the RSSI gate itself (rank parity, audit F6 below) but
+    // own no TBD pass and no lock state of their own.
     // FIX B6: secondaries must confirm stability like the primary path (own
     // per-slot pending counters keyed by FREQUENCY, not by CFAR rank position),
     // instead of creating tracks instantly. A single-frame ripple otherwise
@@ -1456,7 +1458,20 @@ ErrorCode DroneScanner::process_spectrum_message(const ChannelSpectrum& spectrum
             // Skip if frequency is out of valid range
             if (det_freq < MIN_FREQUENCY_HZ || det_freq > MAX_FREQUENCY_HZ) continue;
 
-            if (det_rssi < config_.rssi_threshold_dbm) continue;  // guard
+            // RSSI-GATE RANK PARITY (audit F6): the secondary faces the SAME
+            // bar the primary faced THIS frame - the hysteresis-adjusted
+            // `rssi_threshold` local from the top of this function - never the
+            // raw config value. The old `det_rssi < config_.rssi_threshold_dbm`
+            // accepted >= cfg with NO hysteresis, so a WARM frame (thr = cfg-2)
+            // held detections[1..] 2 dB STRICTER than detections[0] - the very
+            // "secondaries must not stay stricter than the primary" contract
+            // CRITICAL-1 already restored for confirm_count - while a COLD
+            // frame (thr = cfg+2) held them LOOSER than the bar this frame's
+            // primary had already cleared. One frame, one bar: `> rssi_threshold`,
+            // byte-identical to the primary test at signal_detected (same
+            // operator, same value, only the CFAR rank differs). Stack: 0
+            // (register compare). Flash: ~0. No FP, no locks, no new state.
+            if (det_rssi <= rssi_threshold) continue;
             // NOTE: no detection-window gate here — it is a SWEEP-mode concept
             // (see apply_sweep_tracking()); DB scan accepts every confirmed
             // channel detection, same as the primary path below.
@@ -2115,61 +2130,84 @@ bool DroneScanner::is_adaptive_cfar_enabled() const noexcept {
     return config_.adaptive_cfar_enabled;
 }
 
+uint8_t DroneScanner::shape_gate_core(bool apply_prefilter_cap) const noexcept {
+    // Stack: ~12 B (base, gate, rssi_sens, scaled). SRAM: 0. Flash: ~90 B.
+    // No heap, no FP, no locks — see the @pre in scanner.hpp.
+    // SINGLE AUTHOR of the full Step-3 gate (audit DE-1): the three
+    // byte-for-byte copies that used to live in shape_gate_margin(),
+    // effective_spectrum_margin() and shape_gate_margin_try() — under a
+    // standing "any change there MUST be mirrored here" comment — are now
+    // composed here from effective_spectrum_margin() (the BASE, its own
+    // documented single source of truth) + the adaptive/scaling steps.
+    // Manual mirroring is exactly how SHAPE_ADAPT_PREFILTER_CAP (a clamp
+    // invented for the UI-drain prefilter) leaked into the DISPLAY read and
+    // pinned the on-screen gate at <= 10 units for every Mar in Sens mode.
+    //
+    // BASE = effective_spectrum_margin(): Sens mode relaxes the user Mar by
+    // 2 (floor 1) as the PRE-MEASUREMENT fallback only; the noise-adaptive
+    // gate itself caps at the RAW Mar (A-5 contract). No lock inside — see
+    // the @pre: this core must never take the non-recursive fast mutex.
+    const uint8_t base = effective_spectrum_margin();
+
+    if (config_.sensitive_mode) {
+        // SENS ADAPTIVE GATE mirror (SHAPE_ADAPT_*): the same value the
+        // detector uses this frame — the last frame's measurement, written
+        // on this same UI drain thread by update_auto_gate() (never the
+        // scanner thread). Sentinel 0 = no measurement yet (first frame /
+        // chain off) → the relaxed user base, exactly like
+        // shape_gate_margin() always did.
+        const uint8_t gate = (auto_gate_ != 0) ? auto_gate_ : base;
+
+        // PREFILTER CAP (audit D-PRE-GATE) — SCOPE: the UI-drain prefilter
+        // ONLY, whose rule is "keep the frame when (peak - min_bin) >=
+        // returned/2". See constants.hpp SHAPE_ADAPT_PREFILTER_CAP for the
+        // subset proof. It must never reach a consumer whose job is to
+        // MIRROR the detector (the display line / the Step-3 verdict): that
+        // mirror would then judge <= 10 while the detector cuts at
+        // clamp(3s, 8, Mar) — false greens and a frozen line (audit DE-1).
+        if (!apply_prefilter_cap) return gate;
+        return (gate > SHAPE_ADAPT_PREFILTER_CAP) ? SHAPE_ADAPT_PREFILTER_CAP : gate;
+    }
+
+    // Normal mode: scale the base up while the RSSI gate is wide open
+    // (Sens > 75 → rssi_sens > 0); sensitive mode opts out by design.
+    // Saturate to 255 in uint16: base <= 200 (settings clamp) + scaling
+    // <= ~15 can never wrap, regardless of a future clamp change.
+    const int32_t rssi_sens = rssi_sens_units(config_);
+    if (rssi_sens > 0) {
+        const uint16_t scaled = static_cast<uint16_t>(base) +
+            static_cast<uint16_t>(rssi_sens / 2);
+        return (scaled > 255) ? uint8_t{255} : static_cast<uint8_t>(scaled);
+    }
+    return base;
+}
+
 uint8_t DroneScanner::shape_gate_margin_try() const noexcept {
+    // Stack: ~8 B (TryLock guard + return byte). SRAM: 0. Flash: ~40 B.
+    // No heap, no FP, no blocking: TryLock only, fail-open to 0.
     MutexTryLock<LockOrder::DATA_MUTEX> lock(mutex_);
     if (!lock.is_locked()) {
         return 0;
     }
-    // Inline of shape_gate_margin() internals (cannot call the locking
-    // version — ChibiOS fast mutexes are NOT recursive, same-thread relock
-    // would deadlock). Logic duplicated byte-for-byte from
-    // shape_gate_margin()/effective_spectrum_margin() above; any change
-    // there MUST be mirrored here.
-    uint8_t base = config_.spectrum_margin;
-    if (config_.sensitive_mode && base > 2) {
-        base = static_cast<uint8_t>(base - 2);
-    } else if (config_.sensitive_mode) {
-        base = 1;
+    // PREFILTER consumer — the ONLY one that folds in
+    // SHAPE_ADAPT_PREFILTER_CAP (rationale in constants.hpp and in
+    // shape_gate_core()). The lock lives in this wrapper, not in the core:
+    // ChibiOS fast mutexes are NOT recursive, and shape_gate_margin() is
+    // called from in-frame paths that already own DATA_MUTEX.
+    return shape_gate_core(true);
+}
+
+uint8_t DroneScanner::shape_gate_display_try() const noexcept {
+    // Stack: ~8 B (TryLock guard + return byte). SRAM: 0. Flash: ~40 B.
+    // No heap, no FP, no blocking: TryLock only, fail-open to 0.
+    MutexTryLock<LockOrder::DATA_MUTEX> lock(mutex_);
+    if (!lock.is_locked()) {
+        return 0;
     }
-    // SENS ADAPTIVE GATE mirror (SHAPE_ADAPT_*): the same value the
-    // detector uses this frame — the last frame's measurement, written on
-    // this same UI drain thread by update_auto_gate() (never the scanner
-    // thread). Sentinel 0 (no measurement yet) falls back to base exactly
-    // like shape_gate_margin(). A one-frame-stale gate here feeds ONLY the
-    // UI-side half-gate prefilter — but "the rejected frame is still offered
-    // to TBD afterwards" is NOT a complete mitigation: a frame the prefilter
-    // drops never reaches waterfall_history_.push(), so it costs a TBD vote
-    // too. The "UI test is a strict subset of the detector test" contract
-    // therefore needs the cap below to actually hold.
-    // PREFILTER CAP (audit D-PRE-GATE, rev. 2 — see constants.hpp
-    // SHAPE_ADAPT_PREFILTER_CAP): this accessor feeds ONLY the UI-side
-    // sweep drain prefilter, whose rule is "keep the frame when
-    // (peak - min_bin) >= returned/2". The DETECTOR of the same frame uses
-    // the FRESH clamp(3s, FLOOR, base) >= FLOOR, so an uncapped STALE
-    // measurement can exceed 2xFLOOR and make the prefilter stricter than
-    // the detector (Mar > 22 + a falling usable-bin IQR) — dropping a frame
-    // before waterfall_history_.push() and costing a TBD vote too. Capping
-    // at 2*TBD_MIN_ELEVATION_UNITS (10) gives returned/2 = 5 <= FLOOR (8) <=
-    // fresh gate (subset restored), and because min_bin <= p25 the UI
-    // margin is always >= the detector margin, so UI-fail now IMPLIES
-    // detector-fail (provably). The same 5 = the TBD vote floor, so a
-    // frame that could vote in the integrator can never be dropped here
-    // either — the 2*FLOOR=20 rev.1 cap still lost the 6..9 elevation
-    // band at min == p25. Only ever LOWERS the bar; clean-spectrum
-    // behavior (auto_gate_ = FLOOR = 8 <= 10) is unchanged.
-    if (config_.sensitive_mode) {
-        const uint8_t sens_gate = (auto_gate_ != 0) ? auto_gate_ : base;
-        return (sens_gate > SHAPE_ADAPT_PREFILTER_CAP)
-            ? SHAPE_ADAPT_PREFILTER_CAP
-            : sens_gate;
-    }
-    const int32_t rssi_sens = rssi_sens_units(config_);
-    if (!config_.sensitive_mode && rssi_sens > 0) {
-        const uint16_t scaled = static_cast<uint16_t>(base) +
-            static_cast<uint16_t>(rssi_sens / 2);
-        return (scaled > 255) ? 255 : static_cast<uint8_t>(scaled);
-    }
-    return base;
+    // DISPLAY / Step-3-mirror consumer — NO prefilter cap: this value must
+    // equal what the detector actually enforced this frame, or the magenta
+    // gate line and the Step-3 verdict both lie (audit DE-1).
+    return shape_gate_core(false);
 }
 
 bool DroneScanner::is_spectrum_shape_enabled_try() const noexcept {
@@ -2969,36 +3007,23 @@ uint8_t DroneScanner::effective_spectrum_margin() const noexcept {
 }
 
 uint8_t DroneScanner::shape_gate_margin() const noexcept {
-    // FULL apply_shape_filters Step 3 gate: sensitive-mode BASE margin
-    // (effective_spectrum_margin) PLUS the sensitivity scaling Step 3 applies.
-    // rssi_sens > 0 only when the RSSI threshold sits BELOW the -95 dBm
-    // anchor (RSSI_DETECTION_THRESHOLD_DBM, Sens > 75 — high sensitivity):
-    // the RSSI gate is wide open there, so the shape gate scales UP
-    // (+1 unit per 2 sensitivity points) to compensate.
-    // Sensitive mode opts out of scaling by design — the user explicitly
-    // chose maximum weak-signal sensitivity, and scaling would partially
-    // cancel the relaxation.
-    // Saturate to 255: base (up to 200 via settings clamp) + rssi_sens/2
-    // (up to ~15) cannot exceed 215 today, but keep the sum in uint16 and
-    // clamp so a future clamp change cannot reintroduce uint8 wraparound.
-    const uint8_t base = effective_spectrum_margin();
-    // SENS ADAPTIVE GATE (constants.hpp SHAPE_ADAPT_* contract #1): in Sens
-    // mode the gate is the per-frame noise measurement (3σ of the usable-
-    // bin IQR), clamped in update_auto_gate() to [FLOOR, raw Mar] — it
-    // OPENS in clean noise and can never exceed the user's raw value.
-    // Sentinel 0 = no measurement yet (first frame / chain off) → the
-    // relaxed user base (Mar − 2) fallback.
-    if (config_.sensitive_mode) {
-        return (auto_gate_ != 0) ? auto_gate_ : base;
-    }
-    const int32_t rssi_sens = rssi_sens_units(config_);
-    if (!config_.sensitive_mode && rssi_sens > 0) {
-        const uint16_t scaled =
-            static_cast<uint16_t>(base) +
-            static_cast<uint16_t>(rssi_sens / 2);
-        return (scaled > 255) ? 255 : static_cast<uint8_t>(scaled);
-    }
-    return base;
+    // FULL apply_shape_filters Step-3 gate — the detector's own value, so
+    // apply_prefilter_cap == false. All arithmetic now lives in
+    // shape_gate_core() (single author, audit DE-1); this wrapper only
+    // supplies the locking context: NONE. See the @pre on the core — every
+    // caller already owns DATA_MUTEX (scanner.hpp docs on this accessor),
+    // and taking the non-recursive fast mutex here would self-deadlock.
+    //
+    // Semantics, unchanged: sensitive-mode BASE margin
+    // (effective_spectrum_margin) PLUS the sensitivity scaling Step 3
+    // applies in normal mode (rssi_sens > 0 only when the RSSI threshold
+    // sits below the -95 dBm anchor, Sens > 75 — the RSSI gate is wide
+    // open there, so the shape gate scales UP +1 unit per 2 sensitivity
+    // points); sensitive mode opts out of scaling by design. In Sens mode
+    // the returned value is the per-frame noise measurement
+    // clamp(3σ_IQR, SHAPE_ADAPT_GATE_FLOOR, raw Mar), or the relaxed user
+    // base while auto_gate_ == 0 (first frame / chain off).
+    return shape_gate_core(false);
 }
 
 void DroneScanner::update_auto_gate(
@@ -5054,6 +5079,16 @@ void DroneScanner::process_spectrum_sweep(
     // must never be touched here (cross-mode state leak).
     // The C3 barrier applies equally: sweep_signal_present_ is a SINGLE shared
     // bit, so a stale cross-window feed must clear it too.
+    // SWEEP HAS NO RSSI SCHMITT (audit F7, dependency check): this bit is a
+    // PLACEHOLDER — it is written here and never read anywhere in the tree
+    // (declared as such at scanner.hpp). Sweep's bar is the fixed raw
+    // config_.rssi_threshold_dbm at both gate sites (the SINGLE RSSI GATE in
+    // process_spectrum_sweep() and apply_sweep_tracking()'s gate_rssi test);
+    // sweep has no signal_present_-driven gate at all, so wiring this bit into
+    // either test would silently LOOSEN the bar by RSSI_HYSTERESIS_DB on warm
+    // frames — a second, undocumented softener next to the sanctioned
+    // shape_sim_threshold_pct. Persistence across visits is owned by
+    // confirm_count + visit debounce + the Mahalanobis gate instead.
     FreqHz& last_win_hyst = last_hyst_freq_per_win_[win_idx];
     if (center_freq != last_win_hyst || cross_window_stale) {
         sweep_signal_present_ = false;
@@ -5555,7 +5590,11 @@ void DroneScanner::process_spectrum_sweep(
         // only already-accepted values (old behavior: Md+ was a no-op for
         // pass/reject in sweep).
         int32_t peak_rssi = shape_rssi;
-        // SINGLE RSSI GATE — judges the LIVE shape measurement, once.
+        // SINGLE RSSI GATE — judges the LIVE shape measurement, once. (The
+        // identical predicate runs a second time inside apply_sweep_tracking()
+        // for this shape path — same live value, same raw threshold, so it is
+        // idempotent, not a second bar; that copy is the ONLY RSSI test for
+        // the TBD call site in sweep_tbd_pass(), so it must stay.)
         if (shape_rssi <= config_.rssi_threshold_dbm) continue;
         // Audit M1 (FP gate): the user RSSI threshold must judge the LIVE
         // shape measurement. The clamped median below exists only to smooth

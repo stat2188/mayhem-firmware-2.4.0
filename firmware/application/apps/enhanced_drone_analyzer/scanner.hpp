@@ -1449,16 +1449,50 @@ public:
     [[nodiscard]] bool is_adaptive_cfar_enabled() const noexcept;
 
     /**
-     * @brief Full Step-3 shape gate margin WITHOUT locking (sweep fast path).
-     * @return shape_gate_margin() value, or 0 if the mutex is contended.
-     * @details Sweep runs on the UI thread with the scanner thread stopped,
-     *   but perform_scan_cycle() may still hold DATA_MUTEX on entry/exit
-     *   races. Blocking here would stall the 60 Hz DisplayFrameSync tick and
-     *   drop FIFO frames (= sensitivity loss). TryLock + 0-fallback keeps the
-     *   prefilter fail-open (0 margin = everything passes to full analysis).
+     * @brief PREFILTER-capped Step-3 gate WITHOUT locking (UI-drain fast path).
+     * @return shape_gate_margin() folded through SHAPE_ADAPT_PREFILTER_CAP
+     *         in Sens mode (i.e. <= 10 there), or 0 if the mutex is contended.
+     * @details This is the UI-drain PREFILTER accessor — its consumer keeps a
+     *   frame when (peak - min_bin) >= returned/2, so the cap guarantees
+     *   returned/2 <= TBD_MIN_ELEVATION_UNITS and the prefilter stays a
+     *   provable SUBSET of the detector (see constants.hpp
+     *   SHAPE_ADAPT_PREFILTER_CAP). Sweep runs on the UI thread with the
+     *   scanner thread stopped, but perform_scan_cycle() may still hold
+     *   DATA_MUTEX on entry/exit races. Blocking here would stall the 60 Hz
+     *   DisplayFrameSync tick and drop FIFO frames (= sensitivity loss).
+     *   TryLock + 0-fallback keeps the prefilter fail-open (0 margin =
+     *   everything passes to full analysis).
+     * @warning Do NOT use this to draw or mirror the detector's gate: the
+     *          cap pins any display at <= 10 units for every Mar in Sens
+     *          mode (the shipped default), so the on-screen line cannot move
+     *          and the Step-3 mirror judges LOOSER than the detector (false
+     *          green). Use shape_gate_display_try() for that — audit DE-1.
      * @note Stack: ~8 B. No heap, no FP.
      */
     [[nodiscard]] uint8_t shape_gate_margin_try() const noexcept;
+
+    /**
+     * @brief UNCAPPED Step-3 gate for the on-screen gate overlay / mirror.
+     * @return The detector's EFFECTIVE gate (byte-identical to
+     *         shape_gate_margin()), or 0 if the mutex is contended.
+     * @details DISTINCT from shape_gate_margin_try(): that accessor is the
+     *   UI-drain PREFILTER and folds in SHAPE_ADAPT_PREFILTER_CAP so its
+     *   half-gate stays <= TBD_MIN_ELEVATION_UNITS. This one does NOT cap,
+     *   because a display reading the prefilter's value draws the Step-3
+     *   line at <= 10 units for every Mar in Sens mode — the line is then
+     *   provably frozen across the whole 5..200 range, and the Step-3
+     *   mirror judges candidates LOOSER than the detector (false green).
+     *   One accessor, one contract: never fold a prefilter-only clamp into
+     *   a value whose job is to MIRROR the detector (audit DE-1).
+     * @note Same TryLock/0-fallback cadence as shape_gate_margin_try():
+     *   called from DroneScannerUI::build_gate_overlay() at each sweep-pass
+     *   boundary on the UI thread; blocking would stall the 60 Hz tick.
+     *   0 means "contention" exclusively — the core can never return 0 for
+     *   a valid config (settings clamp keeps spectrum_margin >= 5), so the
+     *   caller's raw-config fallback is unambiguous.
+     * @note Stack: ~8 B. No heap, no FP, no blocking.
+     */
+    [[nodiscard]] uint8_t shape_gate_display_try() const noexcept;
 
     /**
      * @brief Shape-detection enable flag WITHOUT blocking (sweep fast path).
@@ -2428,6 +2462,28 @@ private:
      * @note Overflow-safe: base <= 200 (settings clamp), scaling <= +15.
      */
     [[nodiscard]] uint8_t shape_gate_margin() const noexcept;
+
+    /**
+     * @brief SINGLE AUTHOR of the Step-3 gate arithmetic (lock-free core).
+     * @param apply_prefilter_cap true  → also fold in SHAPE_ADAPT_PREFILTER_CAP
+     *        (the UI-drain prefilter's rule ONLY); false → the detector's own
+     *        value, byte-identical to shape_gate_margin().
+     * @return The effective Step-3 gate; never 0 for a valid config.
+     * @pre  The caller is on the scanner/UI-drain thread. DATA_MUTEX is held
+     *       by the TryLock wrappers, or already held by the caller
+     *       (shape_gate_margin()). This function must NOT take the mutex:
+     *       ChibiOS fast mutexes are not recursive and every in-frame caller
+     *       already owns it — a lock here is a self-deadlock.
+     * @note Replaces the full-gate copies that lived in shape_gate_margin()
+     *       and shape_gate_margin_try(); the BASE stays in
+     *       effective_spectrum_margin() (its documented single source of
+     *       truth) and is CALLED from here. Their comments used to say
+     *       "any change there MUST be mirrored here" — manual mirroring is
+     *       exactly how the prefilter cap leaked into the display read
+     *       (audit DE-1).
+     * @note Stack: ~12 B. SRAM: 0. Flash: ~90 B. No heap, no FP.
+     */
+    [[nodiscard]] uint8_t shape_gate_core(bool apply_prefilter_cap) const noexcept;
 
     /**
      * @brief Measure this frame's noise-adaptive Step-3 gate (Sens mode).

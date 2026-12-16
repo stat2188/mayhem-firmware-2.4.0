@@ -460,10 +460,22 @@ Sweep Chart Legend (gate-activity overlay — render_gate_activity()):
                   to the bottom row (true shelf, unchanged)
     magenta dash  Step-3 entry gate (margin_gate units above the shelf,
                   placed on the bars' display scale), dashed 2-on/2-off,
-                  keyed with an "M" at its left end; drawn only when the
-                  gate is set (non-zero). It OVERLAYS the spectrum: the "M"
-                  key and the reject letters use a transparent background,
-                  so the line draws over the picture without eating it.
+                  keyed with its VALUE at its left end — "mNNN" while the
+                  gate is noise-adaptive (Sens ON: the measurement, capped
+                  by Mar, sets it) or "MNNN" when Mar IS the gate — drawn
+                  only when the gate is set (non-zero). Altitude =
+                  noise_floor + margin_gate: a pure function of the SETTING
+                  (the chart's own p15 shelf), never of which verdicts
+                  happen to be on screen. The number matters because the
+                  chart resolves only 256/h units per row (15.06 at the
+                  17-px dual height) while the Mar encoder steps by 5 —
+                  one click is 0.33 px, so the readback is the real
+                  feedback. The gate value is the UNCAPPED detector gate
+                  (shape_gate_display_try) — never the UI-drain prefilter's
+                  SHAPE_ADAPT_PREFILTER_CAP, which would pin it at 10 for
+                  every Mar in Sens mode. It OVERLAYS the spectrum: the key
+                  and the reject letters use a transparent background, so
+                  the line draws over the picture without eating it.
 
     2-px marker   a top-K candidate at its TRUE RF column, height = its
                   power above the bars' display floor:
@@ -475,7 +487,8 @@ Sweep Chart Legend (gate-activity overlay — render_gate_activity()):
   Reject letters: EVERY step that rejected, not just the first one, so a
   candidate failing several gates reports all of them:
 
-    M  Step 3  Margin      (entry gate — also keys the magenta line)
+    M  Step 3  Margin      (entry gate — also keys the magenta line, as
+                           "mNNN"/"MNNN" with the gate's value)
     W  Step 5  Min Width   X  Step 6  Max Width
     S  Step 7  Sharpness   R  Step 8  Peak Ratio
     V  Step 9  Valley      F  Step 10 Flatness
@@ -1281,7 +1294,10 @@ below matches the scanner.cpp comments 1:1 (DB executes 13→15, sweep
   Step 13 обязан сработать» действует поэтому ТОЛЬКО на detections[0] —
   ровно как и весь shape_chain_armed, существующий до этой правки. Вторичные
   в Sens принимаются при score >= shape_sim_threshold_pct с защитой только от HARD-конверта +
-  confirm_count + RSSI-порога. Это консистентно с архитектурой D-B
+  confirm_count + RSSI-порога — того же rssi_threshold с гистерезисом, что у
+  detections[0] в этом кадре (правка F6: один RSSI-порог на кадр, ранг CFAR
+  не важен; раньше вторичные шли без гистерезиса по raw-конфигу и в тёплом
+  кадре были на 2 dB строже первичного). Это консистентно с архитектурой D-B
   (Step 13 по определению DB-primary-only) и НЕ является регрессией.
 
   Публикация: ShapeVerdict записывается ТОЛЬКО при return true — тот же

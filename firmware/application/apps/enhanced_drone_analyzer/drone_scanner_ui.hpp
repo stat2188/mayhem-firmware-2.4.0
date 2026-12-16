@@ -422,8 +422,9 @@ private:
     /**
      * @brief Snapshot the shape-chain gate limits the detector is using.
      * @return GateOverlay built from g_workspace_cfg + the scanner's
-     *         EFFECTIVE Step-3 margin (shape_gate_margin_try, raw-config
-     *         fallback on mutex contention). 0 in every field the snapshot
+     *         EFFECTIVE Step-3 margin (shape_gate_display_try — UNCAPPED,
+     *         raw-config fallback on mutex contention) plus the gate_mode
+     *         that says which law produced it. 0 in every field the snapshot
      *         cannot determine = that gate is off, per GateOverlay contract.
      * @note  Single source of truth for BOTH consumers: the verdict chain
      *        (evaluate_gate_verdicts) and the renderer (set_gate_overlay →

@@ -872,9 +872,10 @@ private:
      *       keeps markers alive under the incremental column redraws.
      * @note Draws FOUR things: the shelf floor line (always), the Step-3
      *       margin-gate line from gate_overlay_.margin_gate (when != 0 —
-     *       keyed with an "M"), and the verdict markers + stacked reject
-     *       letters (when count != 0) — so a pass with zero verdicts still
-     *       shows the user what the gate was.
+     *       keyed with its value, "mNNN"/"MNNN" per gate_overlay_.gate_mode),
+     *       and the verdict markers + stacked reject letters (when count !=
+     *       0) — so a pass with zero verdicts still shows the user what the
+     *       gate was.
      * @note Reject labels follow the LABEL CONTRACT on render_gate_activity():
      *       every failed step, bottom-up stack when it fits, horizontal run
      *       otherwise, never past an edge, never overprinting.
@@ -905,6 +906,7 @@ private:
             f_min, f_max,
             noise_floor,
             gate_overlay_.margin_gate,
+            gate_overlay_.gate_mode,
             composite,
             composite_size,
             smooth_radius_,

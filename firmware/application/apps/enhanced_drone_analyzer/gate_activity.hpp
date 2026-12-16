@@ -116,6 +116,20 @@ struct GateVerdict {
     }
 };
 
+/** @brief How the Step-3 entry gate was derived — drives the key's CASE.
+ *  @note Adaptive → the key reads "mNNN" (noise-adaptive gate, the user's
+ *        Mar only CAPS it — the shipped Sens default, so a stuck low number
+ *        means "the measurement, not the knob, set the gate"); Fixed →
+ *        "MNNN" (Mar IS the gate). Purely cosmetic feedback: 1 byte of
+ *        GateOverlay, no behaviour change.
+ *  @note Zero-initialised to Fixed, so a value-initialised GateOverlay{}
+ *        (the clear path) and DroneDisplay's memcmp change detection stay
+ *        correct across the added field. */
+enum class GateMode : uint8_t {
+    Fixed = 0,     ///< normal mode: gate = Mar (+ rssi_sens/2 above Sens 75)
+    Adaptive = 1,  ///< sensitive_mode ON: gate = clamp(3σ, 8, Mar)
+};
+
 /** @brief Gate overlay limits for spectrum visualization (Flash-resident).
  *  These are the boundaries the UI draws on the spectrum so the user sees
  *  what the gates would accept or reject.
@@ -130,14 +144,21 @@ struct GateVerdict {
 struct GateOverlay {
     uint8_t  margin_gate{};       ///< Step-3 entry gate (units above noise floor).
                                   ///< Pass the detector's EFFECTIVE gate for the
-                                  ///< frame — DroneScanner::shape_gate_margin_try() —
-                                  ///< NOT the raw config margin: at Sens > 75 with
-                                  ///< Sens-mode OFF the detector scales its gate up
-                                  ///< by (Sens−75)/2, and the raw value would make
-                                  ///< this mirror LOOSER than the detector (false
-                                  ///< green). 0 = gate off (mutex contention on the
-                                  ///< _try accessor → fall back to the raw config
-                                  ///< value at the call site).
+                                  ///< frame — DroneScanner::
+                                  ///< shape_gate_display_try() (UNCAPPED — see
+                                  ///< its @warning) — NOT the raw config value:
+                                  ///< at Sens > 75 with Sens-mode OFF the
+                                  ///< detector scales its gate up by
+                                  ///< (Sens−75)/2, and the raw value would make
+                                  ///< this mirror LOOSER than the detector
+                                  ///< (false green). 0 = gate off (mutex
+                                  ///< contention on the _try accessor → fall
+                                  ///< back to the raw config value at the call
+                                  ///< site).
+    GateMode gate_mode{GateMode::Fixed};  ///< Which law produced margin_gate:
+                                  ///< Adaptive (Sens ON, noise-adaptive) vs
+                                  ///< Fixed (Mar IS the gate) — the renderer
+                                  ///< keys the line with "mNNN"/"MNNN".
     uint8_t  maxw_limit{};        ///< Step-6 MaxW width cap in bins (0 = disabled)
     uint8_t  valley_limit{};      ///< Step-9 flank-max margin must be < this (0 = off)
     uint8_t  flatness_limit{};    ///< Step-10 flatness % must be <= this (0 = off)
@@ -312,27 +333,31 @@ struct GlyphLog {
  * @param noise_floor Current shelf — markers are shifted by it exactly as the
  *                  bars are, so they share one vertical scale.
  * @param margin_gate Step-3 entry gate in units above the shelf (0 = off).
+ *                  UNCAPPED detector value (DroneScanner::
+ *                  shape_gate_display_try()) — never the UI-drain prefilter,
+ *                  whose SHAPE_ADAPT_PREFILTER_CAP would pin this line at
+ *                  <= 10 units for every Mar in the default Sens mode.
  *                  Drawn dashed (2-on/2-off) on the bars' own scale and keyed
- *                  with an "M" glyph at its left end, so the line is never an
- *                  unexplained pink dash. Its altitude is the REAL Step-3
- *                  threshold: anchor = the representative frame shelf of the
- *                  verdicts THIS BAND shows (mean of power − margin, i.e. the
- *                  p25+offset shelf their slices were judged against) plus
- *                  margin_gate, mapped through the bars' scale relative to
- *                  `noise_floor`. With no placeable verdict the anchor
- *                  degrades to `noise_floor` (the former behaviour). The
- *                  height is rounded to nearest and pinned to >= 2 rows so a
- *                  sub-pixel margin can never land ON the grey floor row —
- *                  at the defaults (margin 10, dual-sweep chart 17 px)
- *                  (10*17)>>8 == 0, which is exactly how the line merged
- *                  with the shelf and read as a stray pink dash.
+ *                  with "mNNN"/"MNNN" at its left end (case = adaptive vs.
+ *                  fixed gate, see GateMode), so the line is never an
+ *                  unexplained pink dash and the VALUE is readable even when
+ *                  the chart's integer rows cannot resolve a ±5 Mar step
+ *                  (15.06 units/row at the 17-px dual height, 5.57 at the
+ *                  46-px single height — one encoder click is 0.33/0.90 px).
+ *                  Altitude = noise_floor + margin_gate on the bars' scale —
+ *                  the chart's OWN shelf (p15 of the persist buffer), a pure
+ *                  function of the setting, never of which verdicts happen
+ *                  to be on screen — rounded to nearest and pinned to >= 2
+ *                  rows so a sub-pixel gate can never land ON the grey floor
+ *                  row.
+ * @param margin_gate_mode Which law produced margin_gate (key case only).
  * @param glyph_log  Optional OUT: the chart columns each verdict's label
  *                  group occupies (see GlyphLog for the anti-ghost
  *                  contract). Cleared on entry; nullptr = caller does not
  *                  track labels.
  * @note Stack: ~110 bytes (8 x 6 B LabelGeom + 8 B placement bits + ~40 B
- *       of scalars) plus ~50 bytes in the anchor helper ~= 160 bytes.
- *       Flash: ~1100 bytes. No heap, no FP.
+ *       of scalars) plus ~50 bytes in the anchor helper plus 4 B for the
+ *       numeric key buffer ~= 160 bytes. Flash: ~1200 bytes. No heap, no FP.
  * @note Called through DroneDisplay::render_gate_overlay(), which
  *       render_composite_full_band() / render_composite_partial_band() invoke
  *       after the bars — the chart geometry (chart_start_x/y, chart_w/h,
@@ -394,6 +419,7 @@ void render_gate_activity(
     FreqHz f_max,
     uint8_t noise_floor,
     uint8_t margin_gate,
+    GateMode margin_gate_mode,
     const uint8_t* composite,
     size_t composite_size,
     uint8_t smooth_radius,

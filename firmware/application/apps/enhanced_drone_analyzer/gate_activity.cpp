@@ -84,17 +84,23 @@ constexpr uint8_t VALLEY_PROBE_BINS = 6;
  *             mirror can only be STRICTER, never looser: a red marker here
  *             with a green detection on the same frame means easing, not a
  *             bug in this file.
- *             STEP-3 EXCEPTION — the ONE case where the mirror is LOOSER:
- *             with Sens > 75 and Sens-mode OFF the detector scales its
- *             entry gate UP by (Sens−75)/2 (shape_gate_margin()), so a
- *             candidate whose raw margin sits in [raw, raw+scaling) is
- *             REJECTED by the detector but judged here against the raw
- *             value. CLOSED (drone_scanner_ui.cpp build_gate_overlay):
- *             overlay.margin_gate is populated from shape_gate_margin_try()
- *             (the detector's EFFECTIVE margin), falling back to the raw
- *             config value ONLY on mutex contention — a rare, bounded
- *             window in which this mirror can still read looser than the
- *             detector (documented residual, not a silent hole).
+ *             STEP-3 EXCEPTION — the ONE case where the mirror could be
+ *             LOOSER: with Sens > 75 and Sens-mode OFF the detector scales
+ *             its entry gate UP by (Sens−75)/2 (shape_gate_margin()), and
+ *             in Sens mode the detector gates on the noise-adaptive
+ *             clamp(3σ, 8, Mar) — a candidate whose margin sits below that
+ *             is REJECTED by the detector but would be judged here against
+ *             the raw config value. CLOSED (drone_scanner_ui.cpp
+ *             build_gate_overlay): overlay.margin_gate is populated from
+ *             shape_gate_display_try() — byte-identical to
+ *             shape_gate_margin(), UNCAPPED (the prefilter's
+ *             SHAPE_ADAPT_PREFILTER_CAP must never reach this mirror: at
+ *             <= 10 it pinned the gate line for every Mar in Sens mode and
+ *             judged candidates looser than the detector, audit DE-1) —
+ *             falling back to the raw config value ONLY on mutex
+ *             contention — a rare, bounded window in which this mirror can
+ *             still read looser than the detector (documented residual, not
+ *             a silent hole).
  *         (2) Arming / abstention predicates (run_sharp, run_valley,
  *             run_flat, very_strong, dual-peak skip, A-1 raw fallback) are
  *             not mirrored — a step the detector would have skipped is judged
@@ -585,8 +591,8 @@ static ShapeGateBit nth_failed_step(uint16_t failed_mask, uint8_t nth) noexcept 
  *  position and height (green = cleared the chain, red = a step rejected it,
  *  grey = not evaluated) plus the stacked letters of EVERY step that
  *  rejected — and always the two reference lines: the grey shelf floor and,
- *  when margin_gate != 0, the magenta dashed Step-3 entry gate keyed with an
- *  "M" at its left end.
+ *  when margin_gate != 0, the magenta dashed Step-3 entry gate keyed with
+ *  its VALUE ("mNNN"/"MNNN" per GateMode) at its left end.
  *
  *  @param painter   UI painter.
  *  @param verdicts  Array of gate verdicts (from evaluate_candidate_gates).
@@ -605,7 +611,9 @@ static ShapeGateBit nth_failed_step(uint16_t failed_mask, uint8_t nth) noexcept 
  *                   so markers and the gate line keep one vertical scale
  *                   with the drawn columns.
  *  @param margin_gate Step-3 entry gate in units above the shelf (0 = off).
- *                   See the gate-line block below.
+ *                   UNCAPPED detector value — see the gate-line block below.
+ *  @param margin_gate_mode Which law produced it (key case: "m" adaptive vs
+ *                   "M" fixed). Cosmetic only, no geometry change.
  *  @param glyph_log Optional OUT: the chart columns each verdict's label
  *                   group occupies (GlyphLog, anti-ghost contract). Cleared
  *                   on entry; nullptr = caller does not track labels.
@@ -624,8 +632,8 @@ static ShapeGateBit nth_failed_step(uint16_t failed_mask, uint8_t nth) noexcept 
  *                    widened scan already sees, and a label anchored on bars
  *                    alone would land on it.
  *  @note Stack: ~150 bytes (8 x 6 B label geometry + 8 B placement bits +
- *        ~40 B of scalars) plus ~50 bytes in the anchor helper. No heap, no
- *        FP. Flash: ~1100 bytes.
+ *        ~40 B of scalars + 4 B key buffer) plus ~50 bytes in the anchor
+ *        helper. No heap, no FP. Flash: ~1200 bytes.
  *  @note Column index uses the bars' OWN index space, not a w-rescale:
  *           px = (freq − f_min) * COMPOSITE_SIZE / range
  *        Rescaling by w instead would drift a marker away from its bar on
@@ -652,6 +660,7 @@ void render_gate_activity(
     FreqHz f_max,
     uint8_t noise_floor,
     uint8_t margin_gate,
+    GateMode margin_gate_mode,
     const uint8_t* composite,
     size_t composite_size,
     uint8_t smooth_radius,
@@ -676,65 +685,68 @@ void render_gate_activity(
     // bars draw on the shelf MINUS the headroom, so every power-mapped
     // overlay element — the gate line below, the markers and the label bar
     // scan — shares that display floor to stay at the bars' level. The TRUE
-    // shelf still feeds the anchor fallback and the white-line scan inside
-    // label_anchor_top (the smoothed line did not move).
+    // shelf IS the gate anchor now (see rule 1 below) and still feeds the
+    // white-line scan inside label_anchor_top (the smoothed line did not
+    // move).
     const uint8_t bar_floor = raw_display_floor(noise_floor);
 
     // Noise-floor reference line: the bars are drawn shelf-subtracted, so the
     // shelf itself IS the chart's bottom row.
     painter.draw_hline({x0, floor_y}, bar_count, Color::darker_grey());
 
-    // ---- Step-3 entry-gate line (magenta, dashed, keyed "M") ---------------
+    // ---- Step-3 entry-gate line (magenta, dashed, keyed "mNNN"/"MNNN") -----
     // The altitude a peak must clear BEFORE any other shape gate is consulted
-    // (evaluate_candidate_gates Step 3). Two rules make it self-explanatory
+    // (evaluate_candidate_gates Step 3). Three rules make it self-explanatory
     // instead of a stray pink dash:
-    //  (1) HONEST HEIGHT — the anchor is the representative frame shelf of the
-    //      verdicts THIS band shows (mean of power − margin = the p25+offset
-    //      shelf their slices were judged against), not the display floor, so
-    //      the line lands where the detector's real threshold sits; with no
-    //      placeable verdict it degrades to `noise_floor`, the former
-    //      behaviour. The delta is then mapped through the bars' own scale
-    //      RELATIVE to bar_floor — the display floor the bars actually draw
-    //      on (visual raw raise), so the gate stays at its true level
-    //      relative to the raised columns — and rounded to nearest — the old
+    //  (1) HONEST, SETTING-DRIVEN HEIGHT — the anchor is the CHART'S OWN
+    //      shelf (`noise_floor`): the bars are the composite (EMA max-hold)
+    //      series referenced to noise_floor = p15 of the persist buffer, and
+    //      bar_floor = raw_display_floor(noise_floor) = noise_floor −
+    //      RAW_VISUAL_HEADROOM, so the threshold in composite units is
+    //      noise_floor + margin_gate, i.e. exactly margin_gate units above
+    //      the true shelf, which itself sits 16 rows above the grey floor
+    //      line. The former anchor — the mean (power − margin) of the
+    //      verdicts this band happened to show — mixed a SLICE p25 into a
+    //      COMPOSITE chart and made the altitude data-dependent: one setting
+    //      drew at two heights (verdicts present vs. the noise_floor
+    //      fallback) and the line tracked the DATA while ignoring the
+    //      SETTING — the exact inverse of user feedback (audit DE-4).
+    //      Rounded to nearest on the bars' own (power·h)>>8 scale — the old
     //      `(margin*h)>>8` truncated (10*17)>>8 == 0 at the defaults, which
     //      is exactly how the line merged with the grey floor row.
     //  (2) NEVER ON THE FLOOR ROW — pinned to >= 2 rows, so a sub-pixel
     //      margin still reads as a distinct dashed line above the shelf.
-    // Keyed with an "M" glyph at its left end (Step-3 Margin label, same
-    // table as the stacked reject letters) and dashed 2-on/2-off from x0+6,
-    // i.e. past that key.
-    // The "M" key's BOX is computed together with the gate line, drawn right
+    //  (3) NUMERIC READBACK — the chart resolves 256/h units per row (15.06
+    //      at the 17-px dual-sweep height, 5.57 at the 46-px single height)
+    //      while the Mar encoder steps by 5, i.e. 0.33 px / 0.90 px per
+    //      click; without a number the setting is provably invisible for
+    //      every click that does not cross a row boundary (audit DE-3). The
+    //      key's CASE carries the mode: 'm' = the gate is the per-frame
+    //      noise measurement and Mar only CAPS it (Sens ON, the shipped
+    //      default), 'M' = Mar IS the gate — so a stuck "m008" while the
+    //      user raises Mar reads as "the measurement, not the knob, sets the
+    //      gate" instead of "broken".
+    // The key's BOX is computed together with the gate line, drawn right
     // there, and then also used as an OBSTACLE in Pass B: a label group
     // anchored over the left-most columns shares this colour and could
-    // otherwise overprint the key that explains the line. (Verdict MARKERS are
-    // still allowed to cross it — data beats legend, and a 2-px marker can
-    // clip at most 2 of the key's 5 columns; the letters are the ones that
+    // otherwise overprint the key that explains the line. (Verdict MARKERS
+    // are still allowed to cross it — data beats legend, and a 2-px marker
+    // can clip at most 2 of the key's columns; the letters are the ones that
     // would make it unreadable, so they are the ones that dodge it.)
     const bool m_key_on = (margin_gate > 0);
     const int m_key_x = static_cast<int>(x0) + 1;
     int m_key_y = static_cast<int>(y0);
+    // Glyphs actually drawn for the key: "m"/"M" + 1..3 decimal digits.
+    // Pass B must dodge EVERY one of them (the key used to be a single 5x8
+    // cell; with the readback it is up to 4 cells wide). Stack: 1 byte.
+    uint8_t m_key_glyphs = 0;
     if (margin_gate > 0) {
-        uint32_t shelf_sum = 0;
-        uint8_t shelf_n = 0;
-        if (verdicts != nullptr) {
-            for (size_t i = 0; i < count && i < MAX_GATE_VERDICTS; ++i) {
-                const GateVerdict& v = verdicts[i];
-                if (v.freq == 0) continue;
-                if (v.freq < f_min || v.freq >= f_max) continue;
-                if (v.margin == 0) continue;  // peak at/below its shelf: no shelf info
-                shelf_sum += static_cast<uint32_t>(v.power) - static_cast<uint32_t>(v.margin);
-                ++shelf_n;
-            }
-        }
-        const int32_t anchor = (shelf_n > 0)
-            ? static_cast<int32_t>(shelf_sum / shelf_n)
-            : static_cast<int32_t>(noise_floor);
-        int32_t above = anchor + static_cast<int32_t>(margin_gate)
-                      - static_cast<int32_t>(bar_floor);
-        if (above < 0) above = 0;
-        uint32_t gate_h =
-            (static_cast<uint32_t>(above) * static_cast<uint32_t>(h) + 128u) >> 8;
+        const int32_t above = static_cast<int32_t>(noise_floor)
+                            + static_cast<int32_t>(margin_gate)
+                            - static_cast<int32_t>(bar_floor);
+        const uint32_t above_u = (above > 0)
+            ? static_cast<uint32_t>(above) : uint32_t{0};
+        uint32_t gate_h = (above_u * static_cast<uint32_t>(h) + 128u) >> 8;
         if (gate_h < 2u) gate_h = 2u;
         if (gate_h > static_cast<uint32_t>(h)) gate_h = static_cast<uint32_t>(h);
         const uint16_t gate_y =
@@ -742,17 +754,34 @@ void render_gate_activity(
 
         m_key_y = static_cast<int>(gate_y) - LABEL_GLYPH_H;
         if (m_key_y < static_cast<int>(y0)) m_key_y = static_cast<int>(y0);
+
+        // Numeric readback — see rule (3) above. Stack: 4 B, no heap, no FP.
+        char key[4];
+        key[0] = (margin_gate_mode == GateMode::Adaptive) ? 'm' : 'M';
+        key[1] = static_cast<char>('0' + ((margin_gate / 100u) % 10u));
+        key[2] = static_cast<char>('0' + ((margin_gate / 10u) % 10u));
+        key[3] = static_cast<char>('0' + (margin_gate % 10u));
+        m_key_glyphs = static_cast<uint8_t>(
+            (margin_gate >= 100u) ? 3u
+            : (margin_gate >= 10u) ? 2u : 1u);
+
         // Transparent background (magenta = the draw_bitmap contract, see
         // lcd_ili9341.cpp): the key OVERLAYS the spectrum instead of
-        // black-filling its 5x8 cell over the bars — the line must draw over
-        // the picture, never eat it.
+        // black-filling its 5x8 cells over the bars — the line must draw
+        // over the picture, never eat it.
         painter.draw_string({static_cast<uint16_t>(x0 + 1),
                              static_cast<uint16_t>(m_key_y)},
                             ui::font::fixed_5x8, Color::RGB(COLOR_GATE_FLOOR),
-                            Color::magenta(), std::string_view("M", 1));
+                            Color::magenta(),
+                            std::string_view(key,
+                                static_cast<size_t>(1u + m_key_glyphs)));
 
-        // Dashes start past the key: "M" occupies x0+1..x0+5.
-        for (uint16_t off = 6; off < bar_count;
+        // Dashes start past the WIDEST possible key (4 glyphs = 20 px from
+        // x0+1), so the dash PHASE never jumps when the value crosses 10 or
+        // 100 — a shifting pattern would read as the line itself moving.
+        constexpr uint16_t kDashStart =
+            static_cast<uint16_t>(1 + LABEL_GLYPH_W * 4 + 1);  // x0 + 22
+        for (uint16_t off = kDashStart; off < bar_count;
              off = static_cast<uint16_t>(off + 4)) {
             const uint16_t remain = static_cast<uint16_t>(bar_count - off);
             painter.draw_hline({static_cast<uint16_t>(x0 + off), gate_y},
@@ -922,8 +951,21 @@ void render_gate_activity(
             if (lx + LABEL_GLYPH_W > static_cast<int>(x0) + static_cast<int>(w)) continue;
             if (ly < min_glyph_y || ly > max_glyph_y) continue;
             if (label_box_taken(geoms, placed, MAX_GATE_VERDICTS, lx, ly)) continue;
-            // The "M" key is a drawn glyph too — never overprint it.
-            if (m_key_on && glyph_boxes_overlap(lx, ly, m_key_x, m_key_y)) continue;
+            // The key ("m015" = up to 4 glyphs) is a drawn glyph too — never
+            // overprint it. Dodge EVERY cell it actually occupies (the real
+            // width, m_key_glyphs), so no letter is dropped for space the
+            // key never used.
+            if (m_key_on) {
+                bool key_hit = false;
+                for (uint8_t k = 0; k < m_key_glyphs; ++k) {
+                    const int kx = m_key_x + LABEL_GLYPH_W * static_cast<int>(k);
+                    if (glyph_boxes_overlap(lx, ly, kx, m_key_y)) {
+                        key_hit = true;
+                        break;
+                    }
+                }
+                if (key_hit) continue;
+            }
 
             const GateVerdict& v = verdicts[i];
             const ShapeGateBit bit = nth_failed_step(v.gates_failed_mask, j);

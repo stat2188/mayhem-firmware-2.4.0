@@ -2234,7 +2234,7 @@ void DroneScannerUI::update_sweep_pair_display() noexcept {
 // the pass and drawn by DroneDisplay::render_gate_overlay().
 //
 // Stack: ~60 B (candidate ranks + one GateVerdict). No heap, no FP, no locks
-// beyond the one-shot MutexTryLock inside shape_gate_margin_try().
+// beyond the one-shot MutexTryLock inside shape_gate_display_try().
 // ============================================================================
 GateOverlay DroneScannerUI::build_gate_overlay() const noexcept {
     GateOverlay limits{};
@@ -2242,13 +2242,27 @@ GateOverlay DroneScannerUI::build_gate_overlay() const noexcept {
     // Step-3 entry gate: the detector's EFFECTIVE margin, not the raw config
     // value — at high sensitivity the detector scales its gate, and the raw
     // value would make this mirror LOOSER than the detector (false green).
-    // shape_gate_margin_try() returns 0 on mutex contention → fall back to
-    // the raw user value (documented fallback in gate_activity.hpp).
-    // SENS-adaptive easing of the OTHER limits is deliberately NOT applied
-    // (documented divergence on evaluate_candidate_gates).
-    uint8_t margin_gate = scanner_ptr_->shape_gate_margin_try();
+    //
+    // DE-1 FIX: shape_gate_display_try(), NOT shape_gate_margin_try(). The
+    // latter folds in SHAPE_ADAPT_PREFILTER_CAP (= 10), a clamp that exists
+    // solely for the UI-drain prefilter — reading it here pinned the on-screen
+    // gate at <= 10 units for every Mar in Sens mode (the shipped default),
+    // so the magenta gate line could not move for Mar 5..200, and the Step-3
+    // mirror judged candidates looser than the detector (false green).
+    // shape_gate_display_try() is byte-identical to shape_gate_margin().
+    // Contention still returns 0 → fall back to the raw user value
+    // (documented fallback in gate_activity.hpp).
+    uint8_t margin_gate = scanner_ptr_->shape_gate_display_try();
     if (margin_gate == 0) margin_gate = g_workspace_cfg.spectrum_margin;
     limits.margin_gate     = margin_gate;
+    // Key case: Adaptive while the gate is the noise measurement (Sens ON,
+    // the shipped default — Mar only CAPS it), Fixed when Mar IS the gate.
+    // Read from the same config mirror the fallback above uses; 1 byte, no
+    // lock (g_workspace_cfg is written on this same UI thread on commit).
+    limits.gate_mode       = g_workspace_cfg.sensitive_mode
+                                 ? GateMode::Adaptive : GateMode::Fixed;
+    // SENS-adaptive easing of the OTHER limits is deliberately NOT applied
+    // (documented divergence on evaluate_candidate_gates).
     limits.minw_limit      = g_workspace_cfg.spectrum_min_width;
     limits.maxw_limit      = g_workspace_cfg.spectrum_max_width;
     limits.sharpness_limit = g_workspace_cfg.spectrum_peak_sharpness;

@@ -169,9 +169,24 @@ void SpectrumPreviewWidget::paint(ui::Painter& painter) {
         }
     }
 
-    // --- Margin threshold: orange dashed horizontal line ---
-    // Maps margin 0-255 to 0-peak_h pixels. Labeled "M" at left edge.
-    const int margin_px = std::min(peak_h, static_cast<int>(margin_) * peak_h / 255);
+    // --- Margin threshold: orange dashed horizontal line, keyed "M" --------
+    // SCALE FIX (same defect class as the VLY fix above): the old
+    // `Mar * peak_h / 255` mapped the 5..200 field onto 0..42 px, which put
+    // the SHIPPED DEFAULT (Mar 10) at 1 px — below the `> 2` draw guard and
+    // far below the `> 4` label guard, so the one widget whose whole job is
+    // to preview this setting showed NO line and NO letter until Mar 19/31.
+    // Normalise the useful band 0..PREVIEW_MARGIN_MAX onto the plot instead,
+    // round UP so every non-zero step moves, and never draw below 3 px so a
+    // dash row always exists. Mar >= PREVIEW_MARGIN_MAX saturates at the top
+    // — an honest "beyond the plotted band", exactly like the VLY tail.
+    constexpr int PREVIEW_MARGIN_MAX = 60;  // 12 dB — the plot's ceiling
+    int margin_px = 0;
+    if (margin_ > 0) {
+        margin_px = (static_cast<int>(margin_) * peak_h + PREVIEW_MARGIN_MAX - 1)
+                    / PREVIEW_MARGIN_MAX;   // ceil, never 0 for Mar > 0
+        if (margin_px < 3) margin_px = 3;
+        if (margin_px > peak_h) margin_px = peak_h;
+    }
     const int margin_y = floor_y - margin_px;
     if (margin_px > 2) {
         for (int x = x0; x < x0 + w; x += DASH_PERIOD_PX) {
@@ -207,14 +222,17 @@ void SpectrumPreviewWidget::paint(ui::Painter& painter) {
     // DASH PHASE: this line is drawn AFTER the orange margin line, so where
     // valley_px == margin_px a same-phase yellow dash would fully MASK the
     // margin line and one threshold would vanish. Collisions are possible
-    // only while the orange line is actually drawn (margin_px > 2, i.e.
-    // Mar >= 19) and only while valley_px <= peak_h/3 (Mar <= 95): e.g.
-    // VLY=35 meets Mar=42. valley_px = ceil(VLY/6) holds VLY for exactly
-    // 6 consecutive units, so 1-2 of the 41 encoder steps collide at any
-    // such Mar. On that collision only, the segment is shrunk to
-    // DASH_SEGMENT_PX-1 (2 px) and phase-shifted by DASH_SEGMENT_PX (3 px)
-    // so it fills exactly the 2-px gaps of the orange pattern: period 5 =
-    // orange [0,3) + yellow [3,5) + orange [5,8) + ...
+    // whenever the two levels coincide: the margin line is now drawn for
+    // every Mar > 0 (min 3 px — see the SCALE FIX above), while
+    // valley_px <= peak_h/3 = 14, so only Mar <= 20 (margin_px =
+    // ceil(Mar*42/60) <= 14) can collide — e.g. VLY=35 (valley_px =
+    // ceil(35/6) = 6) meets Mar=8 (margin_px = ceil(8*42/60) = 6). Each
+    // level holds 60/42 ≈ 1.43 encoder units, so 1-2 of the 41 steps
+    // collide at any such setting. On that collision only, the segment is
+    // shrunk to DASH_SEGMENT_PX-1 (2 px) and phase-shifted by
+    // DASH_SEGMENT_PX (3 px) so it fills exactly the 2-px gaps of the
+    // orange pattern: period 5 = orange [0,3) + yellow [3,5) + orange
+    // [5,8) + ...
     // Both thresholds stay visible, alternating, precisely when they coincide.
     // Otherwise the line keeps the normal 3-px/5-px pattern from x0, so it
     // never differs from the margin line for no reason.
@@ -280,9 +298,14 @@ void SpectrumPreviewWidget::paint(ui::Painter& painter) {
     // Font: 8x16 default font, positioned to avoid overlap.
     const auto& font = ui::Theme::getInstance()->fg_light->font;
 
-    // "M" near margin dashed line (orange) — identifies the margin threshold.
-    if (margin_px > 4) {
-        painter.draw_string({x0 + 1, margin_y - 14}, font,
+    // "M" near margin dashed line (orange) — identifies the margin
+    // threshold. Drawn whenever the line is (margin_px >= 3 by
+    // construction); the y is clamped into the widget so a tall setting
+    // cannot push the 16-px glyph above the preview rect (at saturation
+    // margin_y - 14 would sit 10 px off-widget).
+    if (margin_px > 2) {
+        const int m_y = std::max(y0, margin_y - 14);
+        painter.draw_string({x0 + 1, m_y}, font,
                             ui::Color::orange(), ui::Color::black(), "M");
     }
 
