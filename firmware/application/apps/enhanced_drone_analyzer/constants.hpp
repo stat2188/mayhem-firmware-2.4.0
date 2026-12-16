@@ -1136,8 +1136,10 @@ constexpr int8_t SWEEP_SHELF_OFFSET_DEFAULT = 0;
  * @note 60 bands (each = 4 composite bins) × WATERFALL_MAX_ROWS rows of history.
  *       Row-oriented: each sweep pass produces one row (60 frequency bands).
  *       Rows scroll top-to-bottom (oldest at top, newest at bottom).
- *       SRAM: WATERFALL_MAX_ROWS × 30 bytes/row = 450 bytes per MiniWaterfall
- *       instance; 5 instances (4 sweep windows + 1 realtime) = 2,250 bytes BSS.
+ *       SRAM: WATERFALL_MAX_ROWS × 30 bytes/row = 840 bytes per MiniWaterfall
+ *       instance; NUM_SWEEP_WATERFALLS(4) instances = 3,360 bytes BSS
+ *       (was 1,800 B at 15 rows; the +1,560 B buys the extra history rows
+ *       freed by the compact BigFrequency — see drone_display.cpp layout).
  *       Each band maps to 4 screen pixels (240 / 60 = 4), giving 4px-wide
  *       vertical stripes — 2.5× finer than the previous 24-band (10px) layout.
  *       Renderer shows min(chart_h, count) rows — fills available height.
@@ -1147,13 +1149,18 @@ constexpr uint16_t WATERFALL_HEIGHT = 60;
 /**
  * @brief Vertical depth (history rows) of each MiniWaterfall.
  * @note Sized to fill the timeline section:
- *       TIMELINE_H(26) − WF_HEADER_H(10) − 1 bottom gap = 15 rows.
- *       Values above 15 only waste SRAM (renderer clips at chart_h);
- *       values below 15 leave permanently blank rows under the waterfall.
- *       Reduced from 21 to 15 to save 900 bytes BSS (5 × 180 bytes)
- *       and prevent stack pressure on tab transitions.
+ *       TIMELINE_H(39) − WF_HEADER_H(10) − 1 bottom gap = 28 rows.
+ *       Values above 28 only waste SRAM (renderer clips at chart_h);
+ *       values below 28 leave permanently blank rows under the waterfall.
+ * @note History: 21 → 15 (SRAM trim) → 28. The 15→28 step is the waterfall
+ *       half of the compact-BigFrequency layout change: the 26 px band the
+ *       halved readout vacated is split +13 px spectrum / +13 px history,
+ *       so the drone list keeps its exact old height. Raise/lower this TOGETHER
+ *       with SPECTRUM_H in DroneDisplay::calculate_layout() — they must sum
+ *       to DISPLAY_H − drone list height (see the GEOMETRY CONTRACT there).
+ *       Cost: 4 instances × 13 rows × 30 B = 1,560 B extra BSS.
  */
-constexpr uint8_t WATERFALL_MAX_ROWS = 15;
+constexpr uint8_t WATERFALL_MAX_ROWS = 28;
 
 // ============================================================================
 // Spectrum Shape Filter Constants

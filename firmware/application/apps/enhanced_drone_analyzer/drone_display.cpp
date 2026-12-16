@@ -206,15 +206,24 @@ DroneDisplay::~DroneDisplay() noexcept {
 // ============================================================================
 
 DroneDisplay::LayoutMetrics DroneDisplay::calculate_layout() const noexcept {
-    // Spectrum section: 58 px (was 50). Freed 8 px from reduced WF_HEADER_H
-    // (18→10) are reinvested here, giving dual-sweep bands 27 px each
-    // instead of 25 px — critical for chart readability in 2x mode.
-    constexpr uint16_t SPECTRUM_H = 58;
-    // Timeline (waterfall) section: WF_HEADER_H(10) + WATERFALL_MAX_ROWS(15)
-    // + 1 bottom gap = 26 px. Renderer clips at chart_h, so extra rows
-    // beyond count() are never drawn.
+    // Spectrum section: 71 px. HISTORY: 50 -> 58 (8 px reclaimed from
+    // WF_HEADER_H 18->10) -> 71 (+13 px from the compact BigFrequency band,
+    // see drone_scanner_ui.hpp BIG_FREQUENCY_H). The +13 is NOT given to the
+    // drone list: it is reinvested in the scan-window panels — dual-sweep
+    // bands go 27 px -> 33 px each, single-sweep chart height 59 px.
+    constexpr uint16_t SPECTRUM_H = 71;
+    // Timeline (waterfall) section: WF_HEADER_H(10) + WATERFALL_MAX_ROWS(28)
+    // + 1 bottom gap = 39 px (was 26 px with 15 rows). The other +13 px of
+    // the compact-readout band lands here as per-window history rows. The
+    // renderer clips at chart_h, so WATERFALL_MAX_ROWS and this section are
+    // sized together in constants.hpp — raising one requires the other.
     constexpr uint16_t TIMELINE_H = WF_HEADER_H + WATERFALL_MAX_ROWS + 1;
 
+    // GEOMETRY CONTRACT (compact BigFrequency, drone_scanner_ui.hpp):
+    //   SPECTRUM_H(71) + TIMELINE_H(39) = 110 = the OLD 58 + 26, so with
+    //   DISPLAY_H(232) the drone list keeps exactly its old 122 px and its
+    //   old top row (42 + 110 = 152). The whole 26 px gained from the
+    //   halved readout goes to the windows; the list does not shrink.
     const uint16_t total_h = parent_rect().size().height();
 
     uint16_t remaining = total_h;

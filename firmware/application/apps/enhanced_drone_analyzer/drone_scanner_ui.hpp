@@ -66,6 +66,21 @@ private:
     static constexpr uint16_t BIG_FREQUENCY_X = 4;
     static constexpr uint16_t BIG_FREQUENCY_Y = 1 * 16;
     static constexpr uint16_t BIG_FREQUENCY_WIDTH = 28 * 8;
+    // COMPACT frequency readout: 26 px instead of the legacy 52 px (half).
+    // BigFrequency derives its glyph scale from the RECT HEIGHT
+    // (>= 52 -> full 32x52 slots, else half 16x26), so this single literal
+    // halves the widget for THIS app only — ui_search / ui_freqman /
+    // ui_scanner all still pass 52 and keep byte-identical rendering.
+    // The 26 px band it vacates (rows 42..67) is handed to drone_display_
+    // below, i.e. to the scan-window panels (spectrum + per-window
+    // waterfalls), NOT to the drone list.
+    static constexpr uint16_t BIG_FREQUENCY_H = 26;
+    // Display panel: directly under the readout (16 + 26 = 42) and still
+    // ending at row 274, the alert strip's top edge — so the alert strip
+    // (274..283) and the button row (284..311) do not move.
+    static constexpr uint16_t DISPLAY_Y = BIG_FREQUENCY_Y + BIG_FREQUENCY_H;
+    static constexpr uint16_t DISPLAY_BOTTOM = 274;
+    static constexpr uint16_t DISPLAY_H = DISPLAY_BOTTOM - DISPLAY_Y;
     static constexpr uint16_t DRONE_TYPE_SPACING = 5;
     static constexpr uint16_t DRONE_TYPE_Y_OFFSET = 20;
 
@@ -182,7 +197,7 @@ private:
     // except for the empty-FIFO fallback copy in the frame-sync handler.
     ChannelSpectrum spectrum_discard_{};
 
-    DroneDisplay drone_display_{{0, 68, DISPLAY_WIDTH, 206}};
+    DroneDisplay drone_display_{{0, DISPLAY_Y, DISPLAY_WIDTH, DISPLAY_H}};
 
     void bigdisplay_update(BigDisplayColor color) noexcept;
     void refresh_ui() noexcept;

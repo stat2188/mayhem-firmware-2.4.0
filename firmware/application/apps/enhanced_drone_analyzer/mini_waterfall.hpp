@@ -25,7 +25,7 @@ namespace drone_analyzer {
  * @note No floating-point -- pure integer arithmetic.
  * @note Thread-safety: single-producer (UI thread), no concurrent access needed.
  *
- * SRAM: MAX_ROWS * ROW_SIZE = 15 * 30 = 450 bytes
+ * SRAM: MAX_ROWS * ROW_SIZE = 28 * 30 = 840 bytes (was 450 B at 15 rows)
  * Stack: ~12 bytes per push_row(), ~8 bytes per get_pixel()
  * Flash: ~400 bytes (all methods inline)
  */
@@ -33,7 +33,7 @@ class MiniWaterfall {
 public:
     static constexpr uint8_t BANDS = WATERFALL_HEIGHT;
     // History depth: sized to fill the timeline section.
-    // TIMELINE_H = WF_HEADER_H(10) + WATERFALL_MAX_ROWS(15) + 1 gap = 26 rows.
+    // TIMELINE_H = WF_HEADER_H(10) + WATERFALL_MAX_ROWS(28) + 1 gap = 39 rows.
     // Renderer clips at chart_h, so extra rows beyond count() are never drawn.
     static constexpr uint8_t MAX_ROWS = WATERFALL_MAX_ROWS;
     static constexpr uint8_t BAND_SIZE = 4;

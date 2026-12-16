@@ -633,8 +633,9 @@ private:
     GateOverlay gate_overlay_{};
 
     // Per-window sweep waterfalls (one independent history per sweep window).
-    // Each MiniWaterfall stores 15 rows × 30 bytes = 450 bytes.
-    // Total: 4 × 450 = 1,800 bytes BSS.
+    // Each MiniWaterfall stores WATERFALL_MAX_ROWS(28) × 30 bytes = 840 bytes.
+    // Total: 4 × 840 = 3,360 bytes BSS (was 1,800 B at 15 rows — the extra
+    // 1,560 B buys the history rows freed by the compact BigFrequency).
     static constexpr uint8_t NUM_SWEEP_WATERFALLS = MAX_SWEEP_WINDOWS;
     std::array<MiniWaterfall, NUM_SWEEP_WATERFALLS> sweep_waterfalls_{};
 

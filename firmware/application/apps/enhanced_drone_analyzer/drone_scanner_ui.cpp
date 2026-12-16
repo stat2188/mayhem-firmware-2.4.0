@@ -477,7 +477,7 @@ FreqHz DroneScannerUI::get_current_frequency_safe() const noexcept {
 DroneScannerUI::DroneScannerUI(NavigationView& nav) noexcept
     : View()
     , nav_(nav)
-    , big_display_{{BIG_FREQUENCY_X, BIG_FREQUENCY_Y, BIG_FREQUENCY_WIDTH, 52}, 0}
+    , big_display_{{BIG_FREQUENCY_X, BIG_FREQUENCY_Y, BIG_FREQUENCY_WIDTH, BIG_FREQUENCY_H}, 0}
     , sweep_transition_guard_()
     , button_debounce_guard_() {
     add_children({
@@ -1166,7 +1166,8 @@ void DroneScannerUI::paint(Painter& painter) {
     // draw_alert_overlay() was deleted with the scanner-view envelope), so
     // every alert in this file — DB load result, OOM refusal, init failure —
     // was invisible. The strip sits in the 10-px band between drone_display_
-    // (rows 68..273) and the button row (284..311): no child widget owns it,
+    // (rows DISPLAY_Y..273 = 42..273) and the button row (284..311): no child
+    // widget owns it,
     // so only this view can paint it.
     //
     // Timer EXPIRY stays in refresh_ui() (one comparison per frame, no

@@ -194,17 +194,20 @@ Memory Budget (from constants.hpp):
   Signal timeline              62        BSS
   RSSI detector                ~108      BSS
   Scanner thread stack         2,048     BSS (THD_WA_SIZE)
-  Mini waterfalls[5]           2,250     BSS (450B each)
+  Mini waterfalls[4]           3,360     view object (840B each; 28 rows)
   Sweep windows[4]             ~1,200    BSS (300B each)
   LG frame buffer              240       BSS
   Workspace buffers            ~728      BSS (cfg + settings)
   Other structures             ~200      BSS
   ─────────────────────────────────────────────
-  TOTAL STATIC RAM             ~8,550    bytes
+  TOTAL STATIC RAM             ~9,660    bytes
   STACK BUDGET                 4,096     bytes (UI thread)
   SCANNER THREAD STACK         2,048     bytes
-  TOTAL MEMORY BUDGET          ~12,646   bytes
+  TOTAL MEMORY BUDGET          ~13,756   bytes
   ─────────────────────────────────────────────
+  NOTE: the MiniWaterfall array lives inside the heap-resident DroneScannerUI
+  object (nav.push), not in .bss — but static heap share the same 128 KB
+  ceiling (push_guard.hpp), so the +1,110 B here is real either way.
 
 Forbidden (will cause HardFault or OOM):
   ✗ std::vector, std::string, std::map, std::unordered_map
@@ -590,7 +593,12 @@ Dwell Behavior:
 The EDA follows the standard Mayhem UI pattern:
 
   DroneScannerUI (main view, inherits ui::View)
-    ├── BigFrequency big_display_        — large 7-segment frequency
+    ├── BigFrequency big_display_        — 7-segment frequency, COMPACT 26 px
+    │                                      (rows 16..41). Its rect height
+    │                                      selects BigFrequency's glyph scale:
+    │                                      >= 52 px = legacy full size, else
+    │                                      half (16x26 slots). Diff render —
+    │                                      only changed digits touch SPI.
     ├── DroneDisplay drone_display_      — spectrum + drone list + waterfall
     ├── Labels labels_                   — LNA/VGA/AMP labels
     ├── LNAGainField field_lna_          — LNA gain control
@@ -606,11 +614,10 @@ The EDA follows the standard Mayhem UI pattern:
     ├── Button button_settings_          — Open settings view
     └── Button button_swp_               — Open sweep settings
 
-  DroneDisplay (custom view, inherits ui::View)
-    ├── Spectrum/Composite rendering     — 240px wide
-    ├── Per-window sweep waterfalls      — MiniWaterfall[4]
-    ├── Drone list                       — sorted by threat level
-    ├── Signal timeline                  — MiniWaterfall (realtime)
+  DroneDisplay (custom view, inherits ui::View) — rows 42..273
+    ├── Spectrum/Composite rendering     — 240px wide, 71px tall (rows 42..112)
+    ├── Per-window sweep waterfalls      — MiniWaterfall[4], 39px (rows 113..151)
+    ├── Drone list                       — sorted by threat level (rows 152..273)
     └── Status bar                       — state + DB count
 
   DroneSettingsView (inherits ui::View)

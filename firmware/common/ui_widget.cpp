@@ -531,84 +531,219 @@ void LiveDateTime::set_seconds_enabled(bool new_value) {
 
 /* BigFrequency **********************************************************/
 
+namespace {
+
+// 7-segment glyph bitmaps (bit s selects segments_unit[s]). constexpr =>
+// Flash: the old per-instance arrays cost ~67 B of SRAM for EVERY widget.
+constexpr uint8_t segment_font[11] = {
+    0b00111111,  // 0: ABCDEF
+    0b00000110,  // 1: AB
+    0b01011011,  // 2: ABDEG
+    0b01001111,  // 3: ABCDG
+    0b01100110,  // 4: BCFG
+    0b01101101,  // 5: ACDFG
+    0b01111101,  // 6: ACDEFG
+    0b00000111,  // 7: ABC
+    0b01111111,  // 8: ABCDEFG
+    0b01101111,  // 9: ABCDFG
+    0b01000000   // -: G
+};
+
+// Segment rectangles for ONE scale unit (slot box 16 x 26). Doubling them
+// reproduces the legacy 32 x 52 table exactly, so scale_ == 2 is pixel
+// identical to the original widget and scale_ == 1 is its true half.
+constexpr Rect segments_unit[7] = {
+    {{2, 0}, {10, 2}},   // A: top
+    {{12, 2}, {2, 10}},  // B: top-right
+    {{12, 14}, {2, 10}}, // C: bottom-right
+    {{2, 24}, {10, 2}},  // D: bottom
+    {{0, 14}, {2, 10}},  // E: bottom-left
+    {{0, 2}, {2, 10}},   // F: top-left
+    {{2, 12}, {10, 2}},  // G: middle
+};
+
+}  // namespace
+
 BigFrequency::BigFrequency(
     Rect parent_rect,
     rf::Frequency frequency)
     : Widget{parent_rect},
       _frequency{frequency} {
+    // FIT-TO-RECT: the rect height alone selects the glyph scale, so a
+    // caller opts into the compact readout purely by passing a shorter
+    // rect (>= 2*unit_height = 52 keeps the legacy full-size rendering).
+    scale_ = (parent_rect.size().height() >= 2 * unit_height) ? SCALE_FULL : uint8_t{1};
 }
 
 void BigFrequency::set(const rf::Frequency frequency) {
+    // No visual change -> skip the widget invalidation entirely. Called
+    // from 60 Hz UI loops; only the changed digits need a repaint.
+    if (frequency == _frequency) return;
+
     _frequency = frequency;
     set_dirty();
 }
 
-void BigFrequency::paint(Painter& painter) {
-    uint32_t i, digit_def;
-    std::array<char, 7> digits;
-    char digit;
-    Point digit_pos;
-    ui::Color segment_color;
+void BigFrequency::prepare_digits(
+    rf::Frequency frequency,
+    std::array<uint8_t, SLOT_COUNT>& digits,
+    uint8_t& leading_blank) const noexcept {
+    if (!frequency) {
+        // "--------" placeholder.
+        digits.fill(GLYPH_DASH);
+        leading_blank = 0;
+        return;
+    }
 
-    if (_frequency != _previous_frequency) {
-        _previous_frequency = _frequency;
+    frequency /= 1000;  // Hz -> kHz: display format is GMMM.KKK(uuu)
 
-        rf::Frequency frequency{_frequency};
-        const auto rect = screen_rect();  // why not use screen_rect() directly for width, ...? it may be too small, but ...
+    for (uint8_t i = 0; i < SLOT_COUNT; ++i) {
+        digits[SLOT_COUNT - 1U - i] = static_cast<uint8_t>(frequency % 10);
+        frequency /= 10;
+    }
 
-        // Erase
-        painter.fill_rectangle(
-            {{0, rect.location().y()}, {screen_width, 52}},
-            Theme::getInstance()->bg_darkest->background);
+    // Suppress leading zeros among the GHz / top MHz slots (indices 0..2).
+    leading_blank = 0;
+    for (uint8_t i = 0; i < LEADING_BLANK_MAX; ++i) {
+        if (digits[i] != 0) break;
+        digits[i] = GLYPH_BLANK;
+        ++leading_blank;
+    }
+}
 
-        // Prepare digits
-        if (!frequency) {
-            digits.fill(10);  // ----.---
-            digit_pos = {(screen_width - ((7 * digit_width) + 8)) / 2, rect.location().y()};
-        } else {
-            frequency /= 1000;  // GMMM.KKK(uuu)
+Coord BigFrequency::slot_x(uint8_t slot, uint8_t leading_blank) const noexcept {
+    // Stack: 8 B. Left edge of the whole 7-slot block ("GMMM.KKK"), centred
+    // on the screen; the trailing dot_gap belongs to the dot after slot 3.
+    const Dim block_w = static_cast<Dim>(
+        (SLOT_COUNT * unit_digit_width + unit_dot_gap) * scale_);
+    const Dim blank_w = static_cast<Dim>(leading_blank * unit_digit_width * scale_);
+    const Coord block_left = static_cast<Coord>(
+        (static_cast<Coord>(screen_width) - block_w - blank_w) / 2);
 
-            for (i = 0; i < 7; i++) {
-                digits[6 - i] = frequency % 10;
-                frequency /= 10;
+    Coord x = static_cast<Coord>(block_left + slot * unit_digit_width * scale_);
+    if (slot > dot_slot) x = static_cast<Coord>(x + unit_dot_gap * scale_);
+    return x;
+}
+
+Dim BigFrequency::slot_width(uint8_t slot) const noexcept {
+    const Dim w = static_cast<Dim>(unit_digit_width * scale_);
+    return (slot == dot_slot) ? static_cast<Dim>(w + unit_dot_gap * scale_) : w;
+}
+
+void BigFrequency::paint_slot(
+    Painter& painter,
+    Coord x,
+    Coord y,
+    uint8_t glyph,
+    bool draw_dot,
+    Color foreground) const noexcept {
+    // Stack: 8 B. Segment rects are scaled from the unit table at draw
+    // time — no per-instance geometry, no heap, no FP.
+    if (glyph < GLYPH_BLANK) {
+        uint8_t segment_def = segment_font[glyph];
+        for (uint8_t s = 0; s < 7; ++s) {
+            if ((segment_def & 1U) != 0) {
+                const Rect& u = segments_unit[s];
+                painter.fill_rectangle(
+                    {{static_cast<Coord>(x + u.location().x() * scale_),
+                      static_cast<Coord>(y + u.location().y() * scale_)},
+                     {static_cast<Dim>(u.size().width() * scale_),
+                      static_cast<Dim>(u.size().height() * scale_)}},
+                    foreground);
             }
-
-            // Remove leading zeros
-            for (i = 0; i < 3; i++) {
-                if (!digits[i])
-                    digits[i] = 16;  // "Don't draw" code
-                else
-                    break;
-            }
-
-            digit_pos = {(Coord)(screen_width - ((7 * digit_width) + 8) - (i * digit_width)) / 2, rect.location().y()};
-        }
-
-        segment_color = style().foreground;
-
-        // Draw
-        for (i = 0; i < 7; i++) {
-            digit = digits[i];
-
-            if (digit < 16) {
-                digit_def = segment_font[(uint8_t)digit];
-
-                for (size_t s = 0; s < 7; s++) {
-                    if (digit_def & 1)
-                        painter.fill_rectangle({digit_pos + segments[s].location(), segments[s].size()}, segment_color);
-                    digit_def >>= 1;
-                }
-            }
-
-            if (i == 3) {
-                // Dot
-                painter.fill_rectangle({digit_pos + Point(34, 48), {4, 4}}, segment_color);
-                digit_pos += {(digit_width + 8), 0};
-            } else {
-                digit_pos += {digit_width, 0};
-            }
+            segment_def >>= 1U;
         }
     }
+
+    if (draw_dot) {
+        painter.fill_rectangle(
+            {{static_cast<Coord>(x + unit_dot_offset_x * scale_),
+              static_cast<Coord>(y + unit_dot_offset_y * scale_)},
+             {static_cast<Dim>(unit_dot_size * scale_),
+              static_cast<Dim>(unit_dot_size * scale_)}},
+            foreground);
+    }
+}
+
+void BigFrequency::erase_slot(
+    Painter& painter,
+    Coord x,
+    Coord y,
+    Dim width,
+    Color background) const noexcept {
+    // Stack: 6 B. Only the slot box is cleared — never the whole strip.
+    painter.fill_rectangle(
+        {{x, y}, {width, static_cast<Dim>(unit_height * scale_)}},
+        background);
+}
+
+void BigFrequency::on_show() {
+    // Framework hook (Painter::paint_widget -> drawn(true)): fires exactly
+    // when the widget re-enters the paint traversal after a period of not
+    // being painted (a covering view was pushed on top, the widget was
+    // detached, ...). Whatever this widget last drew may have been
+    // overwritten meanwhile, so the render cache can no longer be trusted
+    // for slots whose glyph has not changed.
+    reset_render_cache();
+}
+
+void BigFrequency::reset_render_cache() noexcept {
+    // Sentinel state: the next paint() is forced down the full-redraw path,
+    // which erases the whole strip before drawing every slot.
+    rendered_glyphs_.fill(GLYPH_UNKNOWN);
+    rendered_leading_blank_ = LEADING_BLANK_MAX + 1;
+    rendered_foreground_ = Color{};
+    rendered_background_ = Color{};
+    set_dirty();  // guaranteed repaint inside the same traversal pass
+}
+
+void BigFrequency::paint(Painter& painter) {
+    // Stack: ~32 B (digits array + locals). SRAM delta: 0. Flash: ~380 B.
+    // Diff render: a stable frequency costs 7 integer compares and ZERO
+    // SPI transfers; only a changed slot is erased + redrawn. This is what
+    // removed the per-frame flicker (the old code erased screen_width x 52
+    // and redrew all 7 digits on every frequency change).
+    std::array<uint8_t, SLOT_COUNT> digits{};
+    uint8_t leading_blank = 0;
+    prepare_digits(_frequency, digits, leading_blank);
+
+    const Color foreground = style().foreground;
+    const Color background = Theme::getInstance()->bg_darkest->background;
+    const Coord y = screen_rect().location().y();
+    const Dim disp_h = static_cast<Dim>(unit_height * scale_);
+
+    const bool full_redraw =
+        (leading_blank != rendered_leading_blank_) ||
+        (foreground.v != rendered_foreground_.v) ||
+        (background.v != rendered_background_.v);  // theme switch guard
+
+    if (full_redraw) {
+        // Full strip erase + all slots (first paint, block shift, color).
+        painter.fill_rectangle(
+            {{0, y}, {screen_width, disp_h}},
+            background);
+
+        for (uint8_t slot = 0; slot < SLOT_COUNT; ++slot) {
+            paint_slot(painter, slot_x(slot, leading_blank), y, digits[slot],
+                       slot == dot_slot, foreground);
+            rendered_glyphs_[slot] = digits[slot];
+        }
+    } else {
+        // Hot path: erase and redraw only the digit slots that changed.
+        for (uint8_t slot = 0; slot < SLOT_COUNT; ++slot) {
+            if (digits[slot] == rendered_glyphs_[slot]) continue;
+
+            const Coord x = slot_x(slot, leading_blank);
+            erase_slot(painter, x, y, slot_width(slot), background);
+            paint_slot(painter, x, y, digits[slot], slot == dot_slot, foreground);
+
+            rendered_glyphs_[slot] = digits[slot];
+        }
+    }
+
+    rendered_leading_blank_ = leading_blank;
+    rendered_foreground_ = foreground;
+    rendered_background_ = background;
 }
 
 /* ProgressBar ***********************************************************/

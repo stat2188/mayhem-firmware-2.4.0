@@ -37,6 +37,7 @@
 
 #include "ui/ui_font_fixed_5x8.hpp"
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <string>
@@ -287,42 +288,120 @@ class LiveDateTime : public Widget {
     std::string text{};
 };
 
+/**
+ * @brief Full-width 7-segment frequency readout, format "GMMM.KKK".
+ *
+ * RENDERING CONTRACT (diff render — no full-strip repaint per frame):
+ *  - paint() recomputes the glyph for each of the 7 slots and redraws ONLY
+ *    the slots whose glyph (or the block offset / colors) actually changed.
+ *    A stable frequency costs 7 integer compares and ZERO SPI transfers.
+ *  - A full-strip erase happens only when the leading-blank count changed
+ *    (the block re-centers) or the theme/style color changed.
+ *  - on_show() invalidates the cache when the widget re-enters the paint
+ *    traversal, because the pixels underneath can no longer be trusted.
+ *  This is what stops the 60 Hz flicker: the old implementation erased
+ *  screen_width x display_height and redrew every segment on each change.
+ *
+ * SIZING: the glyph scale is derived from the widget rect, so a caller
+ * opts into the compact rendering purely by passing a shorter rect:
+ *  - rect height >= 2 * unit_height (52) → scale 2 →32 x 52 slots (legacy);
+ *  - otherwise                          → scale 1 → 16 x 26 slots (half size).
+ * The scale never overflows the rect. Geometry is stored ONCE at unit
+ * scale in Flash and multiplied at draw time — no per-instance tables
+ * (the old per-instance segment_font[]/segments[] cost ~67 B SRAM each).
+ *
+ * @note SRAM per instance: 7 glyph bytes + 1 blank count + 2 Color (4 B)
+ *       + scale = 13 B, plus the base Widget.
+ */
 class BigFrequency : public Widget {
    public:
+    /**
+     * @brief Construct the readout inside @p parent_rect.
+     * @param rect Placement rect; its HEIGHT selects the glyph scale.
+     * @param frequency Initial frequency (0 renders the "--------" holder).
+     */
     BigFrequency(Rect parent_rect, rf::Frequency frequency);
 
+    /**
+     * @brief Set the frequency to display.
+     * @note No-op when the value is unchanged — safe to call from a 60 Hz
+     *       update loop; the widget is invalidated only on a real change.
+     */
     void set(const rf::Frequency frequency);
 
     void paint(Painter& painter) override;
 
+    /**
+     * @brief Drop the incremental render cache when the widget re-enters
+     *        the paint traversal (covering view popped, re-attach, ...).
+     * @note Called by Widget::drawn(true) from Painter::paint_widget().
+     */
+    void on_show() override;
+
    private:
+    // Glyph codes for one 7-segment slot (layout: "GMMM.KKK").
+    static constexpr uint8_t GLYPH_DASH = 10;       // '-' (G segment only)
+    static constexpr uint8_t GLYPH_BLANK = 16;      // slot suppressed (leading zero)
+    static constexpr uint8_t GLYPH_UNKNOWN = 0xFF;  // slot never rendered yet
+    static constexpr uint8_t SLOT_COUNT = 7;
+    static constexpr uint8_t LEADING_BLANK_MAX = 3;  // only G/M/M may blank out
+    static constexpr uint8_t dot_slot = 3;           // dot is drawn after this slot
+
+    // UNIT geometry (scale_ == 1) — exactly half of the legacy 32 x 52 slot,
+    // so scale_ == 2 reproduces the old pixel layout bit for bit.
+    static constexpr Dim unit_digit_width = 16;
+    static constexpr Dim unit_height = 26;
+    static constexpr Dim unit_dot_gap = 4;
+    static constexpr Coord unit_dot_offset_x = 17;
+    static constexpr Coord unit_dot_offset_y = 24;
+    static constexpr Dim unit_dot_size = 2;
+    static constexpr uint8_t SCALE_FULL = 2;
+
+    /** @brief Convert a frequency into the 7 slot glyphs + blank count. */
+    void prepare_digits(
+        rf::Frequency frequency,
+        std::array<uint8_t, SLOT_COUNT>& digits,
+        uint8_t& leading_blank) const noexcept;
+
+    /** @brief Left edge of slot @p slot for the given blank offset. */
+    [[nodiscard]] Coord slot_x(uint8_t slot, uint8_t leading_blank) const noexcept;
+
+    /** @brief Width of slot @p slot (the dot slot reserves the dot gap). */
+    [[nodiscard]] Dim slot_width(uint8_t slot) const noexcept;
+
+    void paint_slot(
+        Painter& painter,
+        Coord x,
+        Coord y,
+        uint8_t glyph,
+        bool draw_dot,
+        Color foreground) const noexcept;
+
+    void erase_slot(
+        Painter& painter,
+        Coord x,
+        Coord y,
+        Dim width,
+        Color background) const noexcept;
+
+    /** @brief Sentinel state so the next paint() takes the full-redraw path. */
+    void reset_render_cache() noexcept;
+
     rf::Frequency _frequency;
-    rf::Frequency _previous_frequency{~0LL};
+    uint8_t scale_{SCALE_FULL};
 
-    static constexpr Dim digit_width = 32;
-
-    const uint8_t segment_font[11] = {
-        0b00111111,  // 0: ABCDEF
-        0b00000110,  // 1: AB
-        0b01011011,  // 2: ABDEG
-        0b01001111,  // 3: ABCDG
-        0b01100110,  // 4: BCFG
-        0b01101101,  // 5: ACDFG
-        0b01111101,  // 6: ACDEFG
-        0b00000111,  // 7: ABC
-        0b01111111,  // 8: ABCDEFG
-        0b01101111,  // 9: ABCDFG
-        0b01000000   // -: G
-    };
-
-    const Rect segments[7] = {
-        {{4, 0}, {20, 4}},
-        {{24, 4}, {4, 20}},
-        {{24, 28}, {4, 20}},
-        {{4, 48}, {20, 4}},
-        {{0, 28}, {4, 20}},
-        {{0, 4}, {4, 20}},
-        {{4, 24}, {20, 4}}};
+    // Last-rendered state: one glyph code per slot plus the block offset
+    // (leading-blank count) and colors. paint() redraws only slots whose
+    // glyph actually changed since the previous render.
+    std::array<uint8_t, SLOT_COUNT> rendered_glyphs_{{
+        GLYPH_UNKNOWN, GLYPH_UNKNOWN, GLYPH_UNKNOWN,
+        GLYPH_UNKNOWN, GLYPH_UNKNOWN, GLYPH_UNKNOWN,
+        GLYPH_UNKNOWN}};
+    // LEADING_BLANK_MAX + 1 is unreachable for a real render => the first
+    // paint always takes the full-redraw path (safe against stale pixels).
+    uint8_t rendered_leading_blank_{LEADING_BLANK_MAX + 1};
+    Color rendered_foreground_{};
+    Color rendered_background_{};
 };
 
 class ProgressBar : public Widget {
