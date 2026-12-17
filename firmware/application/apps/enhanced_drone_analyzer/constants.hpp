@@ -1194,16 +1194,18 @@ constexpr uint8_t DEFAULT_SPECTRUM_MARGIN = 10;
  *       wide) and wide digital FPV pass comfortably. The flatness
  *       wide-fragment waiver (FLATNESS_WIDE_WAIVER_BINS) follows THIS
  *       default by construction.
- * @note TBD below-gate EXEMPT side effect: the MinW narrowband guard in
- *       tbd_peak_is_narrowband() exempts below-gate targets while
- *       spectrum_min_width sits at THIS default floor
- *       (minw_applies = peak_margin >= gate || min_width > default). At the
- *       default floor the exempt lets below-gate targets with width < 40
- *       bins pass the MinW guard by design — the in-frame path still
- *       enforces the full 40-bin edge. Raising MinW above 40 extends
- *       enforcement to the below-gate path too (NOTE for upgraders: a
+ * @note TBD MinW EXEMPT side effect (vestigial since the 2026-12 MAR hard
+ *       floor): the MinW narrowband guard in tbd_peak_is_narrowband()
+ *       exempts below-gate targets while spectrum_min_width sits at THIS
+ *       default floor (minw_applies = peak_margin >= gate ||
+ *       min_width > default). Below-gate targets can no longer reach the
+ *       confirm threshold (shelf + max(TBD_MIN_ELEVATION_UNITS, gate)), so
+ *       the exempt branch now only fires for the gate-0 degenerate path;
+ *       in-frame and above-gate TBD targets are judged against the full
+ *       value either way. Raising MinW above 40 extends
+ *       enforcement everywhere (NOTE for upgraders: a
  *       saved file that still carries the OLD default 60 now counts as
- *       "raised" and gets full below-gate enforcement).
+ *       "raised").
  * @note History: 2 bins ≈ 156 kHz (permissive, "pass narrow AND wide"),
  *       9 bins ≈ 700 kHz (older analog-FPV default), 20 ≈ 1.56 MHz,
  *       60 ≈ 4.69 MHz (strict 2026-10 set), 40 ≈ 3.13 MHz (current).
@@ -1765,31 +1767,41 @@ constexpr uint8_t WIDTH_FLOOR_CONTAM_DELTA_UNITS = 10;
 // ============================================================================
 // Track-Before-Detect (TBD) Confirmation Constants
 // ============================================================================
-// TBD is the multi-frame weak-signal integrator: it confirms a bin that never
-// cleared the Step-3 margin gate but stays elevated across TBD_MIN_FRAMES
-// frames of the same waterfall window (~9 dB integration gain). Its confirm
-// threshold is the RSSI threshold (Sens) FLOORED at the noise-relative value
-// below, because the RSSI term alone is not a noise-relative criterion:
+// TBD is the multi-frame integrator: it confirms a bin that CLEARED the
+// Step-3 margin gate in >= TBD_MIN_FRAMES frames of the same waterfall window
+// but was missed by the single-frame confirm in any one of them (CFAR ratio
+// miss, RSSI-gate flicker) — the above-gate rescue path. Since 2026-12 (user
+// decision, MAR = hard floor) its confirm threshold is floored at the frame's
+// OWN Step-3 gate, so a target that never cleared the gate can no longer
+// gather votes and enter the drone list below the on-screen gate line; the
+// below-gate weak-signal class is closed by design.
+// The threshold is the RSSI threshold (Sens) FLOORED at the noise-relative
+// value below, because the RSSI term alone is not a noise-relative criterion:
 //   threshold_units = (rssi_threshold_dbm + total_gain) * 5 + 255
 // clamps to 0 for any total gain <= 54 dB at the default Sens (-105 dBm), and
 // "3 of N frames above 0" is then satisfied by pure noise (a bin only has to
-// be non-zero). Until now that hole was masked inadvertently by the frame-drop
+// be non-zero). That hole was previously masked inadvertently by the frame-drop
 // prefilter (sweep_sensitivity.hpp::sweep_fast_prefilter), which discarded the
 // frame before TBD could look at it and thereby also amputated the genuine
-// below-half-gate weak-signal class.
+// below-half-gate weak-signal class (the regression TBD existed to fix).
 
 /**
- * @brief Noise-relative floor for the TBD confirm threshold (spectrum.db units, 5 units = 1 dB).
+ * @brief Noise-relative fallback floor for the TBD confirm threshold (spectrum.db units, 5 units = 1 dB).
+ * @note Since 2026-12 the effective elevation is max(TBD_MIN_ELEVATION_UNITS,
+ *       Step-3 gate) — see sweep_sensitivity.hpp::sweep_tbd_effective_threshold.
+ *       This constant is the floor ONLY under the gate for the two degenerate
+ *       cases: the first-frame placeholder gate (auto_gate_ sentinel → base
+ *       Mar−2, which sits at 3 when Mar = 5) and mutex contention on the
+ *       _try accessors (gate 0 → fail-open to exactly the pre-2026-12
+ *       threshold, never fail-closed).
  * @note 5 units = 1.0 dB ≈ 2.5σ of the per-bin noise fluctuation around the
  *       25th-percentile shelf (σ ≈ 2 units by the codebase's own noise
- *       model), so a single noise bin reaches it rarely and a 3-of-N
- *       coincidence stays small, while genuine below-gate emissions
- *       (1-4 dB above the shelf) stay reachable.
- * @note MUST stay BELOW DEFAULT_SPECTRUM_MARGIN / 2: the TBD confirm
- *       threshold doubles as the sweep frame-reachability limit
- *       (sweep_sensitivity.hpp::sweep_tbd_frame_reachable), so a floor above
- *       half the Step-3 gate would cut frames BEFORE the integrator can vote
- *       — reintroducing the regression this constant removes. A
+ *       model), so even the degenerate gate-0 path keeps a single noise bin
+ *       from voting often enough to confirm.
+ * @note MUST stay <= DEFAULT_SPECTRUM_MARGIN / 2: the degenerate gate-0
+ *       reachability limit must be no stricter than the historical
+ *       half-of-default-gate bar, so a contention/cold-cache frame is never
+ *       dropped earlier than the pre-2026-12 design dropped it. A
  *       static_assert() below enforces the relation at compile time.
  *       (Was 6 units ≈ 3σ when the default margin was 20; lowered to 5 when
  *       the margin default dropped to 10 — 2×5 ≤ 10 keeps the assert green.)
@@ -1802,16 +1814,16 @@ constexpr uint8_t WIDTH_FLOOR_CONTAM_DELTA_UNITS = 10;
  */
 constexpr uint8_t TBD_MIN_ELEVATION_UNITS = 5;
 
-// Parity guard: the floor must remain usable as a frame-reachability limit.
-// 2 × TBD_MIN_ELEVATION_UNITS <= DEFAULT_SPECTRUM_MARGIN keeps the floor at
-// or below half of the DEFAULT Step-3 gate, so the reachability test can never
-// be stricter than the prefilter's half-gate for the default configuration.
+// Sanity guard on the degenerate (gate-0) floor: 2 × TBD_MIN_ELEVATION_UNITS
+// <= DEFAULT_SPECTRUM_MARGIN keeps the contention/cold-cache fallback at or
+// below half of the DEFAULT Step-3 gate, i.e. never stricter than the
+// historical bar for the default configuration.
 static_assert(
     (2u * static_cast<uint16_t>(TBD_MIN_ELEVATION_UNITS)) <=
         static_cast<uint16_t>(DEFAULT_SPECTRUM_MARGIN),
-    "TBD_MIN_ELEVATION_UNITS must stay <= DEFAULT_SPECTRUM_MARGIN / 2: the "
-    "TBD floor is also the sweep frame-reachability limit, and a higher floor "
-    "would cut frames before the weak-signal integrator can vote");
+    "TBD_MIN_ELEVATION_UNITS must stay <= DEFAULT_SPECTRUM_MARGIN / 2: it is "
+    "the gate-0 fallback of the sweep frame-reachability limit, and a higher "
+    "floor would drop contended frames earlier than the pre-2026-12 design");
 
 /**
  * @brief Divisor of the Step-3 gate used as the FLOOR of the TBD width-anchor

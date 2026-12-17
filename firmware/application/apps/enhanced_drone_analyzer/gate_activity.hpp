@@ -151,14 +151,37 @@ struct GateOverlay {
                                   ///< detector scales its gate up by
                                   ///< (Sens−75)/2, and the raw value would make
                                   ///< this mirror LOOSER than the detector
-                                  ///< (false green). 0 = gate off (mutex
-                                  ///< contention on the _try accessor → fall
-                                  ///< back to the raw config value at the call
-                                  ///< site).
+                                  ///< (false green). On mutex contention the
+                                  ///< call site falls back to its CACHED last
+                                  ///< effective gate (never the raw config
+                                  ///< value — that fallback drew the line at
+                                  ///< Mar while the detector admitted at the
+                                  ///< capped auto-gate, the round-3 "detections
+                                  ///< below the line" defect); 0 only when no
+                                  ///< effective gate was ever read = gate off.
     GateMode gate_mode{GateMode::Fixed};  ///< Which law produced margin_gate:
                                   ///< Adaptive (Sens ON, noise-adaptive) vs
                                   ///< Fixed (Mar IS the gate) — the renderer
                                   ///< keys the line with "mNNN"/"MNNN".
+    uint8_t  line_shelf[2]{};     ///< PER-BAND detector shelf (slice p25 +
+                                  ///< sweep_shelf_offset, MIN over the pass) the
+                                  ///< band's verdicts were judged against — the
+                                  ///< gate LINE's altitude anchor. The chart's
+                                  ///< OWN shelf (p15 of the EMA max-hold persist
+                                  ///< buffer) runs HOT above this by the
+                                  ///< max-hold bias, so anchoring there drew the
+                                  ///< line ABOVE the detector's real admission
+                                  ///< bar and below-line peaks were admitted.
+                                  ///< Index = display band (0 = upper, 1 =
+                                  ///< lower). Meaningless unless the matching
+                                  ///< line_shelf_valid bit is set.
+    uint8_t  line_shelf_valid{};  ///< Bit N set = line_shelf[N] was measured
+                                  ///< this pass (bit0 = band 0, bit1 = band 1).
+                                  ///< 0 = unknown → the renderer draws NO gate
+                                  ///< line: a line at a guessed altitude is the
+                                  ///< exact defect this field removes (same
+                                  ///< honesty rule as FIX S-1 for gates that
+                                  ///< never run).
     uint8_t  maxw_limit{};        ///< Step-6 MaxW width cap in bins (0 = disabled)
     uint8_t  valley_limit{};      ///< Step-9 flank-max margin must be < this (0 = off)
     uint8_t  flatness_limit{};    ///< Step-10 flatness % must be <= this (0 = off)
@@ -331,7 +354,10 @@ struct GlyphLog {
  *                  so the height mapping is byte-identical to theirs).
  * @param f_min,f_max Linear frequency bounds of the chart.
  * @param noise_floor Current shelf — markers are shifted by it exactly as the
- *                  bars are, so they share one vertical scale.
+ *                  bars are, so they share one vertical scale. This is the
+ *                  CHART's shelf (p15 of the persist buffer): it derives the
+ *                  bars' display floor, NOT the gate line's anchor (see
+ *                  line_shelf).
  * @param margin_gate Step-3 entry gate in units above the shelf (0 = off).
  *                  UNCAPPED detector value (DroneScanner::
  *                  shape_gate_display_try()) — never the UI-drain prefilter,
@@ -344,13 +370,22 @@ struct GlyphLog {
  *                  the chart's integer rows cannot resolve a ±5 Mar step
  *                  (15.06 units/row at the 17-px dual height, 5.57 at the
  *                  46-px single height — one encoder click is 0.33/0.90 px).
- *                  Altitude = noise_floor + margin_gate on the bars' scale —
- *                  the chart's OWN shelf (p15 of the persist buffer), a pure
- *                  function of the setting, never of which verdicts happen
- *                  to be on screen — rounded to nearest and pinned to >= 2
- *                  rows so a sub-pixel gate can never land ON the grey floor
- *                  row.
+ *                  Altitude = line_shelf + margin_gate on the bars' scale —
+ *                  rounded to nearest and pinned to >= 2 rows so a sub-pixel
+ *                  gate can never land ON the grey floor row.
  * @param margin_gate_mode Which law produced margin_gate (key case only).
+ * @param line_shelf This band's DETECTOR shelf (slice p25 + sweep_shelf_offset,
+ *                  MIN over the pass — GateOverlay::line_shelf[band]) — the
+ *                  EXACT reference the detector's Step 3 and this band's own
+ *                  verdicts judged against, so the line and the markers share
+ *                  ONE anchor (round-3 fix: the former chart-shelf anchor
+ *                  (p15 of the EMA max-hold persist) sat above the admission
+ *                  bar by the max-hold bias and below-line peaks entered the
+ *                  list). Ignored when line_shelf_valid is false.
+ * @param line_shelf_valid false = this band's shelf was never measured → the
+ *                  gate line and its key are NOT drawn (markers still are):
+ *                  an unknown anchor must not be guessed — that guess was the
+ *                  defect this parameter removes.
  * @param glyph_log  Optional OUT: the chart columns each verdict's label
  *                  group occupies (see GlyphLog for the anti-ghost
  *                  contract). Cleared on entry; nullptr = caller does not
@@ -420,6 +455,8 @@ void render_gate_activity(
     uint8_t noise_floor,
     uint8_t margin_gate,
     GateMode margin_gate_mode,
+    uint8_t line_shelf,
+    bool line_shelf_valid,
     const uint8_t* composite,
     size_t composite_size,
     uint8_t smooth_radius,

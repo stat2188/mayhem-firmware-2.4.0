@@ -310,7 +310,22 @@ void DroneScannerUI::register_handlers() noexcept {
                                         d_shape_on,
                                         d_peak,
                                         d_nf_shelf,
-                                        this->scanner_ptr_->sweep_tbd_threshold_units_try());
+                                        this->scanner_ptr_->sweep_tbd_threshold_units_try(),
+                                        // MAR HARD FLOOR (2026-12), SUBSET
+                                        // DIRECTION: the drain forwards the
+                                        // PREFILTER's gate (shape_gate_
+                                        // margin_try — SHAPE_ADAPT_PREFILTER_
+                                        // CAP folded in, so <= the detector's
+                                        // uncapped cfg_margin), keeping the
+                                        // drain's reachability threshold <=
+                                        // the detector's: the UI can offer a
+                                        // frame the detector re-gates, never
+                                        // drop one the detector would keep
+                                        // (no vote is ever lost). Contention
+                                        // → 0 → the max(TBD_MIN_ELEVATION_
+                                        // UNITS, 0) floor fails open to the
+                                        // pre-2026-12 bar, never fail-closed.
+                                        this->scanner_ptr_->shape_gate_margin_try());
                                 }
                             }
                             if (drain_detect && this->scanner_ptr_ != nullptr) {
@@ -2237,7 +2252,7 @@ void DroneScannerUI::update_sweep_pair_display() noexcept {
 // Stack: ~60 B (candidate ranks + one GateVerdict). No heap, no FP, no locks
 // beyond the one-shot MutexTryLock inside shape_gate_display_try().
 // ============================================================================
-GateOverlay DroneScannerUI::build_gate_overlay() const noexcept {
+GateOverlay DroneScannerUI::build_gate_overlay() noexcept {
     GateOverlay limits{};
     if (scanner_ptr_ == nullptr) return limits;
     // Step-3 entry gate: the detector's EFFECTIVE margin, not the raw config
@@ -2251,10 +2266,20 @@ GateOverlay DroneScannerUI::build_gate_overlay() const noexcept {
     // so the magenta gate line could not move for Mar 5..200, and the Step-3
     // mirror judged candidates looser than the detector (false green).
     // shape_gate_display_try() is byte-identical to shape_gate_margin().
-    // Contention still returns 0 → fall back to the raw user value
-    // (documented fallback in gate_activity.hpp).
+    //
+    // CONTENTION FALLBACK (round-3): on a contended read use the CACHED last
+    // effective gate, never the raw config value — at the Sens defaults Mar
+    // is a CAP (gate = clamp(3σ, 8, Mar)), so raw Mar drew the line at e.g.
+    // 60 while the detector admitted at 8: the line lied HIGH and below-line
+    // detections were admitted, the exact defect this round removes. A cold
+    // cache (no effective gate ever read) yields 0 = no line — an unknown
+    // anchor is never guessed (same honesty rule as line_shelf_valid).
     uint8_t margin_gate = scanner_ptr_->shape_gate_display_try();
-    if (margin_gate == 0) margin_gate = g_workspace_cfg.spectrum_margin;
+    if (margin_gate != 0) {
+        last_effective_gate_ = margin_gate;
+    } else {
+        margin_gate = last_effective_gate_;
+    }
     limits.margin_gate     = margin_gate;
     // Key case: Adaptive while the gate is the noise measurement (Sens ON,
     // the shipped default — Mar only CAPS it), Fixed when Mar IS the gate.
@@ -2262,6 +2287,44 @@ GateOverlay DroneScannerUI::build_gate_overlay() const noexcept {
     // lock (g_workspace_cfg is written on this same UI thread on commit).
     limits.gate_mode       = g_workspace_cfg.sensitive_mode
                                  ? GateMode::Adaptive : GateMode::Fixed;
+    // GATE-LINE ANCHOR (round-3): per displayed band, the MIN detector shelf
+    // (slice p25 + offset) over this pass — the reference the detector's Step
+    // 3 and that band's own verdicts judged against. The window mapping is
+    // IDENTICAL to push_gate_verdicts() below (band 0 ← w0 in dual mode else
+    // the single enabled window; band 1 ← w1 in dual mode, else the same
+    // window so a stray band-1 render cannot fall back to another anchor).
+    // Invalid bit stays clear while a window has evaluated no slice this
+    // pass → the renderer draws no line for that band instead of guessing.
+    {
+        const uint8_t w0 = current_pair_;
+        const uint8_t w1 = static_cast<uint8_t>(w0 + 1);
+        const bool w0_on = (w0 < MAX_SWEEP_WINDOWS) && sweep_[w0].enabled;
+        const bool w1_on = (w1 < MAX_SWEEP_WINDOWS) && sweep_[w1].enabled;
+        const bool dual = w0_on && w1_on;
+        const uint8_t single = w0_on ? w0
+                                     : (w1_on ? w1 : MAX_SWEEP_WINDOWS);
+        const uint8_t band0_win = dual ? w0 : single;
+        if (band0_win < MAX_SWEEP_WINDOWS) {
+            const SweepWindow& bw = sweep_[band0_win];
+            if (bw.gate_line_shelf_valid) {
+                limits.line_shelf[0] = bw.gate_line_shelf;
+                limits.line_shelf_valid |= 0x01u;
+                if (!dual) {
+                    // Single mode: band 1 is not rendered (dual-sweep only);
+                    // mirror band 0 anyway so a stray render cannot draw a
+                    // line from an unknown anchor.
+                    limits.line_shelf[1] = bw.gate_line_shelf;
+                    limits.line_shelf_valid |= 0x02u;
+                }
+            }
+        }
+        if (dual && sweep_[w1].gate_line_shelf_valid) {
+            // Dual mode: band 1 is w1's OWN window — never w0's shelf (a
+            // shared anchor would put band 1's line above its frames' bar).
+            limits.line_shelf[1] = sweep_[w1].gate_line_shelf;
+            limits.line_shelf_valid |= 0x02u;
+        }
+    }
     // SENS-adaptive easing of the OTHER limits is deliberately NOT applied
     // (documented divergence on evaluate_candidate_gates).
     limits.minw_limit      = g_workspace_cfg.spectrum_min_width;
@@ -2295,6 +2358,21 @@ void DroneScannerUI::evaluate_gate_verdicts(
     const int32_t biased = static_cast<int32_t>(shelf)
         + static_cast<int32_t>(g_workspace_cfg.sweep_shelf_offset);
     shelf = static_cast<uint8_t>((biased < 0) ? 0 : ((biased > 255) ? 255 : biased));
+
+    // GATE-LINE ANCHOR (round-3): this is the EXACT shelf the verdicts below
+    // are judged against and the detector's own Step 3 used for this slice —
+    // accumulate the pass MINIMUM so the pushed line (push_gate_verdicts →
+    // GateOverlay::line_shelf) is a lower bound of EVERY frame's admission
+    // bar in this window: a peak drawn under the line can never have been
+    // admitted (min, not last: a single higher last-slice shelf would put
+    // the line above an earlier frame's bar). Reset to invalid in
+    // SweepWindow::reset() at pass start. Stack: 0 B.
+    if (!win.gate_line_shelf_valid) {
+        win.gate_line_shelf = shelf;
+        win.gate_line_shelf_valid = true;
+    } else if (shelf < win.gate_line_shelf) {
+        win.gate_line_shelf = shelf;
+    }
 
     // ---- PHASE 1: rank usable-region local maxima above the shelf ----
     // Two phases keep the chain cost bounded: the rank pass is comparisons
@@ -2582,6 +2660,14 @@ void DroneScannerUI::SweepWindow::reset() noexcept {
     // window range, different max-hold) and read as a stale/false gate result.
     // Cleared here — reset() is the ONE pass-start choke point.
     gate_verdict_count = 0;
+    // Pass-start choke point for the gate-LINE anchor as well: the MIN shelf
+    // must re-accumulate from THIS pass's slices, or a stale (possibly
+    // lower) shelf from an old pass would draw the line below the current
+    // frames' admission bar and claim rejections that never happened.
+    // push_gate_verdicts() runs BEFORE this reset at pass end (the display
+    // keeps its own copy in GateOverlay until the next push).
+    gate_line_shelf_valid = false;
+    gate_line_shelf = 0;
     f_center = f_center_ini;
     pixel_index = 0;
     pixel_max = 0;

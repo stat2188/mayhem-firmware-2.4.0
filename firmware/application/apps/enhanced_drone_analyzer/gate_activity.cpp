@@ -609,11 +609,19 @@ static ShapeGateBit nth_failed_step(uint16_t failed_mask, uint8_t nth) noexcept 
  *                   power-mapped element shares is derived from it via
  *                   raw_display_floor(), exactly as the bars derive theirs,
  *                   so markers and the gate line keep one vertical scale
- *                   with the drawn columns.
+ *                   with the drawn columns. It anchors the BARS only; the
+ *                   gate line's altitude anchor is line_shelf (below).
  *  @param margin_gate Step-3 entry gate in units above the shelf (0 = off).
  *                   UNCAPPED detector value — see the gate-line block below.
  *  @param margin_gate_mode Which law produced it (key case: "m" adaptive vs
  *                   "M" fixed). Cosmetic only, no geometry change.
+ *  @param line_shelf This band's detector shelf (slice p25 + offset, MIN over
+ *                   the pass) — the gate line is drawn margin_gate units
+ *                   ABOVE THIS, i.e. at the detector's real admission bar
+ *                   (round-3 fix; see rule 1 in the gate-line block).
+ *  @param line_shelf_valid false = never measured → no gate line and no key
+ *                   are drawn (markers still are): an unknown anchor is
+ *                   never guessed.
  *  @param glyph_log Optional OUT: the chart columns each verdict's label
  *                   group occupies (GlyphLog, anti-ghost contract). Cleared
  *                   on entry; nullptr = caller does not track labels.
@@ -661,6 +669,8 @@ void render_gate_activity(
     uint8_t noise_floor,
     uint8_t margin_gate,
     GateMode margin_gate_mode,
+    uint8_t line_shelf,
+    bool line_shelf_valid,
     const uint8_t* composite,
     size_t composite_size,
     uint8_t smooth_radius,
@@ -683,11 +693,12 @@ void render_gate_activity(
 
     // VISUAL-ONLY raw raise (raw_display_floor(), RAW_VISUAL_HEADROOM): the
     // bars draw on the shelf MINUS the headroom, so every power-mapped
-    // overlay element — the gate line below, the markers and the label bar
-    // scan — shares that display floor to stay at the bars' level. The TRUE
-    // shelf IS the gate anchor now (see rule 1 below) and still feeds the
-    // white-line scan inside label_anchor_top (the smoothed line did not
-    // move).
+    // overlay element — the markers and the label bar scan — shares that
+    // display floor to stay at the bars' level. The gate line uses the SAME
+    // floor (bar_floor below) but a DIFFERENT anchor (line_shelf, the
+    // detector's admission reference) — see rule 1. The chart's shelf still
+    // feeds the white-line scan inside label_anchor_top (the smoothed line
+    // did not move).
     const uint8_t bar_floor = raw_display_floor(noise_floor);
 
     // Noise-floor reference line: the bars are drawn shelf-subtracted, so the
@@ -698,22 +709,33 @@ void render_gate_activity(
     // The altitude a peak must clear BEFORE any other shape gate is consulted
     // (evaluate_candidate_gates Step 3). Three rules make it self-explanatory
     // instead of a stray pink dash:
-    //  (1) HONEST, SETTING-DRIVEN HEIGHT — the anchor is the CHART'S OWN
-    //      shelf (`noise_floor`): the bars are the composite (EMA max-hold)
-    //      series referenced to noise_floor = p15 of the persist buffer, and
-    //      bar_floor = raw_display_floor(noise_floor) = noise_floor −
-    //      RAW_VISUAL_HEADROOM, so the threshold in composite units is
-    //      noise_floor + margin_gate, i.e. exactly margin_gate units above
-    //      the true shelf, which itself sits 16 rows above the grey floor
-    //      line. The former anchor — the mean (power − margin) of the
-    //      verdicts this band happened to show — mixed a SLICE p25 into a
-    //      COMPOSITE chart and made the altitude data-dependent: one setting
-    //      drew at two heights (verdicts present vs. the noise_floor
-    //      fallback) and the line tracked the DATA while ignoring the
-    //      SETTING — the exact inverse of user feedback (audit DE-4).
-    //      Rounded to nearest on the bars' own (power·h)>>8 scale — the old
+    //  (1) HONEST HEIGHT — THE DETECTOR'S OWN ADMISSION BAR (round-3 fix).
+    //      The anchor is `line_shelf` = the slice p25 + sweep_shelf_offset the
+    //      detector's Step 3 and THIS band's verdicts judged against (MIN over
+    //      the pass), so the line sits exactly margin_gate units above the
+    //      bar a peak had to clear to be admitted: a peak BELOW the line can
+    //      never have produced a track, and a green marker can never stand
+    //      under it. The former anchor — the chart's OWN shelf, p15 of the
+    //      EMA max-hold persist buffer — sits above the slice p25 by the
+    //      max-hold bias (a persisted maximum never dips below the frame that
+    //      produced it), so the line was drawn ABOVE the real admission bar
+    //      and below-line peaks entered the list (the round-3 defect).
+    //      The anchor BEFORE that — the mean (power − margin) of the verdicts
+    //      this band happened to show — mixed a SLICE statistic into a
+    //      COMPOSITE chart and let one setting draw at two heights (audit
+    //      DE-4); line_shelf is per-band, push-gated (valid bit) and never
+    //      verdict-derived, so DE-4's rule (one setting = one altitude, never
+    //      data-tracked) holds: it tracks the NOISE REFERENCE the detector
+    //      itself uses, not the detections.
+    //      bar_floor = raw_display_floor(noise_floor) keeps the line on the
+    //      bars' own (power·h)>>8 scale; rounded to nearest — the old
     //      `(margin*h)>>8` truncated (10*17)>>8 == 0 at the defaults, which
     //      is exactly how the line merged with the grey floor row.
+    //  (1a) NO ANCHOR, NO LINE — line_shelf_valid == false (this band's shelf
+    //      never measured: no detector look yet this pass) draws neither the
+    //      dashes nor the key. A line at a guessed altitude is the very
+    //      defect rule 1 removes; the markers still draw (they carry their
+    //      own measured power).
     //  (2) NEVER ON THE FLOOR ROW — pinned to >= 2 rows, so a sub-pixel
     //      margin still reads as a distinct dashed line above the shelf.
     //  (3) NUMERIC READBACK — the chart resolves 256/h units per row (15.06
@@ -733,15 +755,15 @@ void render_gate_activity(
     // are still allowed to cross it — data beats legend, and a 2-px marker
     // can clip at most 2 of the key's columns; the letters are the ones that
     // would make it unreadable, so they are the ones that dodge it.)
-    const bool m_key_on = (margin_gate > 0);
+    const bool m_key_on = (margin_gate > 0) && line_shelf_valid;
     const int m_key_x = static_cast<int>(x0) + 1;
     int m_key_y = static_cast<int>(y0);
     // Glyphs actually drawn for the key: "m"/"M" + 1..3 decimal digits.
     // Pass B must dodge EVERY one of them (the key used to be a single 5x8
     // cell; with the readback it is up to 4 cells wide). Stack: 1 byte.
     uint8_t m_key_glyphs = 0;
-    if (margin_gate > 0) {
-        const int32_t above = static_cast<int32_t>(noise_floor)
+    if (m_key_on) {
+        const int32_t above = static_cast<int32_t>(line_shelf)
                             + static_cast<int32_t>(margin_gate)
                             - static_cast<int32_t>(bar_floor);
         const uint32_t above_u = (above > 0)

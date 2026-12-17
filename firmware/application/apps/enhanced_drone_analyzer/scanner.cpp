@@ -967,8 +967,14 @@ ErrorCode DroneScanner::process_spectrum_message(const ChannelSpectrum& spectrum
     // shape step — TBD honors width gates only, so without this flag the
     // Valley/Sharp/Flat/Sym rejections were silently resurrected
     // TBD_MIN_FRAMES later and every shape setting below the gate was dead.
-    // Targets BELOW the margin gate keep the integration path (weak-signal
-    // purpose of TBD is preserved).
+    //
+    // MAR HARD FLOOR (2026-12, user decision): the confirm threshold below is
+    // floored at THIS frame's Step-3 gate, not at the old fixed
+    // TBD_MIN_ELEVATION_UNITS — a target that never cleared the margin gate
+    // can no longer gather votes, confirm and enter the drone list UNDER the
+    // on-screen gate line. TBD keeps only its above-gate rescue role (a peak
+    // that clears the gate in >= TBD_MIN_FRAMES of the window but misses a
+    // single-frame confirm — CFAR ratio miss, RSSI-gate flicker).
     if (!signal_detected && waterfall_history_.is_warm(TBD_MIN_FRAMES)
         && config_.spectrum_detection_enabled
         && !shape_result.shape_rejected_after_margin) {
@@ -1024,14 +1030,21 @@ ErrorCode DroneScanner::process_spectrum_message(const ChannelSpectrum& spectrum
         const int32_t total_gain_tbd = get_current_total_gain();
         // Confirm threshold = inverse-encoded RSSI term (Sens, here with the
         // DB hysteresis offset) FLOORED at this frame's noise shelf +
-        // TBD_MIN_ELEVATION_UNITS. Single derivation shared with the sweep
-        // confirm gate and the sweep frame gate — without the floor the RSSI
-        // term clamps to 0 for any total gain <= 54 dB (default Sens) and
-        // "active_frames >= TBD_MIN_FRAMES" degrades to "non-zero in N frames",
-        // which pure noise satisfies.
+        // max(TBD_MIN_ELEVATION_UNITS, Step-3 gate) — the MAR HARD FLOOR
+        // (2026-12): the vote bar is now EXACTLY the admission bar Step 3
+        // enforced this frame (shape_gate_margin() — lock-free wrapper, safe
+        // under the DATA_MUTEX this handler already holds; auto_gate_ was
+        // refreshed by analyze_spectrum_shape_multi() above, so the value is
+        // THIS frame's). A below-gate bin can no longer gather votes and
+        // confirm, so no track ever enters the list under the gate line.
+        // Single derivation shared with the sweep confirm gate and BOTH
+        // frame-reachability gates — without the floor the RSSI term clamps
+        // to 0 for any total gain <= 54 dB (default Sens) and "active_frames
+        // >= TBD_MIN_FRAMES" degrades to "non-zero in N frames", which pure
+        // noise satisfies.
         const uint8_t threshold = sweep_tbd_effective_threshold(
             sweep_tbd_threshold_units(rssi_threshold, total_gain_tbd),
-            tbd_noise_floor);
+            tbd_noise_floor, shape_gate_margin());
         const uint8_t active_frames = waterfall_history_.count_above_threshold(tbd_peak_bin, threshold);
 
         // PRESENT-NOW requirement (FIX): frame age 0 in the waterfall IS the
@@ -4508,6 +4521,14 @@ bool DroneScanner::tbd_peak_is_narrowband(
     // and where subsequent peaks re-appeared across the window.
     // Stack: ~20 bytes. Flash: ~80 bytes.
     //
+    // SCOPE (2026-12 MAR hard floor): every envelope reaching this guard now
+    // sits AT or ABOVE the gate — the confirm threshold floors at
+    // shelf + max(TBD_MIN_ELEVATION_UNITS, gate) — so the below-gate branches
+    // further down (gate/3 anchor floor, MinW exempt) fire only through the
+    // gate-0 degenerate path (first-frame sentinel / _try contention). They
+    // remain as defense-in-depth so the guard stays TOTAL for every input;
+    // the class they were tuned for (below-gate confirmations) is closed.
+    //
     // A-4 ANALYSIS (2026-10): there is deliberately NO flatness guard in the
     // TBD path — two candidates were evaluated and rejected as unsound:
     // (a) envelope flatness (per-bin max over the waterfall window) — a
@@ -5244,7 +5265,8 @@ void DroneScanner::process_spectrum_sweep(
     // Pure-noise slices skip the ~2000+ cycles of CFAR + 12-step shape chain,
     // BUT the gate no longer decides alone. The multi-frame TBD integrator is
     // the weak-signal path, and its reach is set by ITS OWN criterion (RSSI
-    // threshold floored at the noise shelf + TBD_MIN_ELEVATION_UNITS) — not by
+    // threshold floored at the noise shelf + max(TBD_MIN_ELEVATION_UNITS,
+    // cfg_margin) — the MAR hard floor of 2026-12) — not by
     // half of the Step-3 shape gate. That half-gate (2.0-3.2 dB and RISING with
     // the Sensitivity knob, so the control responded INVERTED for weak
     // targets) discarded every frame below it, making TBD structurally blind
@@ -5267,9 +5289,14 @@ void DroneScanner::process_spectrum_sweep(
             frame_peak_power, noise_floor, cfg_margin)) {
         const uint8_t tbd_threshold_units = sweep_tbd_threshold_units(
             config_.rssi_threshold_dbm, frame_total_gain);
+        // MAR HARD FLOOR (2026-12): reachability now shares the confirm
+        // gate's Step-3 floor (cfg_margin snapshot), so the equivalence
+        // stays exact — a frame whose peak sits below shelf + gate cannot
+        // produce the present-now vote TBD requires and is dropped whole.
         if (!sweep_tbd_frame_reachable(
                 config_.spectrum_detection_enabled,
-                frame_peak_power, noise_floor, tbd_threshold_units)) {
+                frame_peak_power, noise_floor, tbd_threshold_units,
+                cfg_margin)) {
             return;  // neither heavy-detectable nor TBD-reachable
         }
         // Weak-signal path only: no CFAR, no shape chain, no tracking — the
@@ -5280,10 +5307,10 @@ void DroneScanner::process_spectrum_sweep(
         // prefilter saves here is only the SKIPPED heavy chain (CFAR + the
         // 12-step shape); the envelope scan is the price of weak-signal
         // reach and the pre-prefilter TBD tail paid it too. Frames below
-        // noise_floor + TBD_MIN_ELEVATION_UNITS still die in the two
-        // compares above (~30 cycles).
+        // noise_floor + max(TBD_MIN_ELEVATION_UNITS, cfg_margin) still die
+        // in the two compares above (~30 cycles).
         sweep_tbd_pass(win_idx, spectrum, center_freq, f_min, f_max,
-                       noise_floor, frame_total_gain,
+                       noise_floor, cfg_margin, frame_total_gain,
                        /*any_peak_passed_shape=*/false,
                        /*shape_blocked_tbd=*/false);
         return;
@@ -5681,7 +5708,7 @@ void DroneScanner::process_spectrum_sweep(
     // (cheap integrator-only branch near the top of this function) and this
     // path can never diverge in semantics.
     sweep_tbd_pass(win_idx, spectrum, center_freq, f_min, f_max, noise_floor,
-                   frame_total_gain, any_peak_passed_shape,
+                   cfg_margin, frame_total_gain, any_peak_passed_shape,
                    shape_blocked_tbd);
 }
 
@@ -5692,6 +5719,7 @@ void DroneScanner::sweep_tbd_pass(
     FreqHz f_min,
     FreqHz f_max,
     uint8_t noise_floor,
+    uint8_t gate,
     int32_t frame_total_gain,
     bool any_peak_passed_shape,
     bool shape_blocked_tbd
@@ -5700,8 +5728,10 @@ void DroneScanner::sweep_tbd_pass(
     // shape rejection, in this frame outranks the integrator — TBD honours
     // widths only and would resurrect the rejected signal TBD_MIN_FRAMES
     // later, silently voiding the user's Valley/Sharpness/Flatness/Symmetry
-    // settings. Below-gate peaks never reach this guard, so the weak-signal
-    // purpose of TBD is preserved.
+    // settings. Below-gate peaks can no longer reach this pass AT ALL (the
+    // confirm threshold below is floored at `gate` — MAR hard floor,
+    // 2026-12), so the weak-signal class TBD used to own is closed and the
+    // integrator is an above-gate rescue path only.
     if (any_peak_passed_shape || shape_blocked_tbd) return;
     if (!config_.spectrum_detection_enabled) return;
     if (!waterfall_history_.is_warm(TBD_MIN_FRAMES)) return;
@@ -5721,13 +5751,16 @@ void DroneScanner::sweep_tbd_pass(
     }
 
     // Confirm threshold: RSSI term (Sens) FLOORED at this frame's noise shelf +
-    // TBD_MIN_ELEVATION_UNITS — the SAME single derivation the DB confirm gate
-    // and the sweep frame-reachability gate use, so all three agree by
-    // construction. Frame-level gain is cached (P0-2: it cannot change
-    // mid-frame).
+    // max(TBD_MIN_ELEVATION_UNITS, gate) — the MAR HARD FLOOR (2026-12): the
+    // vote bar equals the Step-3 admission bar of this frame (`gate` is the
+    // caller's cfg_margin snapshot — the same value the collect gate and the
+    // shape chain consumed), so a below-gate bin never confirms. The SAME
+    // single derivation serves the DB confirm gate and both frame-
+    // reachability gates, so all agree by construction. Frame-level gain is
+    // cached (P0-2: it cannot change mid-frame).
     const uint8_t threshold = sweep_tbd_effective_threshold(
         sweep_tbd_threshold_units(config_.rssi_threshold_dbm, frame_total_gain),
-        noise_floor);
+        noise_floor, gate);
     const uint8_t active_frames =
         waterfall_history_.count_above_threshold(tbd_peak_bin, threshold);
 

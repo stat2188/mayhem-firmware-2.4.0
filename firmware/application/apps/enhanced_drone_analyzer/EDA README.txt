@@ -466,15 +466,29 @@ Sweep Chart Legend (gate-activity overlay — render_gate_activity()):
                   keyed with its VALUE at its left end — "mNNN" while the
                   gate is noise-adaptive (Sens ON: the measurement, capped
                   by Mar, sets it) or "MNNN" when Mar IS the gate — drawn
-                  only when the gate is set (non-zero). Altitude =
-                  noise_floor + margin_gate: a pure function of the SETTING
-                  (the chart's own p15 shelf), never of which verdicts
-                  happen to be on screen. The number matters because the
+                  only when the gate is set (non-zero) AND this band's
+                  detector shelf was measured this pass (line_shelf_valid —
+                  an unknown anchor draws NO line rather than a guessed
+                  one). Altitude = line_shelf + margin_gate: line_shelf is
+                  the band's detector reference (slice p25 + shelf offset,
+                  MIN over the pass) — the EXACT bar the detector's Step 3
+                  and this band's own verdicts judged against, so the line
+                  is the admission bar itself: a peak under it can never
+                  have produced a track (round-3 fix — the former anchor,
+                  the chart's own p15-of-EMA-max-hold shelf, sits above the
+                  slice p25 by the max-hold bias and drew the line above
+                  the real gate, letting below-line detections into the
+                  list; the verdict-derived anchor before that was rejected
+                  in audit DE-4 for tracking the data). The number matters
+                  because the
                   chart resolves only 256/h units per row (15.06 at the
                   17-px dual height) while the Mar encoder steps by 5 —
                   one click is 0.33 px, so the readback is the real
                   feedback. The gate value is the UNCAPPED detector gate
-                  (shape_gate_display_try) — never the UI-drain prefilter's
+                  (shape_gate_display_try; on mutex contention the CACHED
+                  last effective gate — never the raw config value, which
+                  at Sens defaults is a CAP far above the real gate; a cold
+                  cache means no line) — never the UI-drain prefilter's
                   SHAPE_ADAPT_PREFILTER_CAP, which would pin it at 10 for
                   every Mar in Sens mode. It OVERLAYS the spectrum: the key
                   and the reject letters use a transparent background, so
@@ -840,16 +854,22 @@ below matches the scanner.cpp comments 1:1 (DB executes 13→15, sweep
     peak_margin < Step-3 gate / 2 → frame dropped before CFAR + shape chain
     (~2 compares instead of ~2000+ cycles). RSSI-only mode
     (spectrum_detection_enabled OFF) bypasses the gate entirely.
-    TBD EXEMPTION (sensitivity contract): a half-gate failure drops the frame
-    ONLY when sweep_tbd_frame_reachable() also fails — i.e. the peak is below
-    the TBD confirm floor (next block). Reachability is an EQUIVALENCE, not a
-    heuristic: such a peak cannot produce the present-now vote TBD requires,
-    so dropping it changes no TBD decision. Frames in
-    [noise + floor, gate/2) therefore still reach the integrator instead of
-    being cut outright — the weak-signal regression this contract restores.
+    TBD EXEMPTION (sensitivity contract, updated 2026-12 — MAR hard floor):
+    a half-gate failure drops the frame ONLY when sweep_tbd_frame_reachable()
+    also fails. Reachability is an EQUIVALENCE, not a heuristic: the test is
+    peak >= MAX(RSSI units, noise + max(TBD_MIN_ELEVATION_UNITS, gate)) — the
+    SAME expression the confirm threshold uses — so a dropped frame's peak
+    cannot produce the present-now vote TBD requires and dropping it changes
+    no TBD decision. Since the floor equals the gate, a below-gate peak fails
+    BOTH tests and is cut whole (by design: below-gate targets can no longer
+    confirm — see the TBD block); the exemption's live content is now the
+    255-saturation corner (peak == 255 with noise + gate > 255, where the
+    prefilter's half-gate fails but the saturated threshold is still met).
     The UI drain loop applies the SAME two-condition test with its min-based
     shelf clamp(min + SWEEP_SHELF_OFFSET), a strict subset of the detector's
-    clamp(p25 + SWEEP_SHELF_OFFSET) gate: the clamp is monotone, so
+    clamp(p25 + SWEEP_SHELF_OFFSET) gate, and with its capped prefilter gate
+    (SHAPE_ADAPT_PREFILTER_CAP, <= the detector's cfg_margin — same subset
+    direction): the clamp is monotone, so
     min <= p25 survives the shared offset and the UI can never drop a frame
     the detector would keep (this was FALSE for negative offsets before both
     sides shared the offset — the un-biased min shelf then sat above the
@@ -860,55 +880,70 @@ below matches the scanner.cpp comments 1:1 (DB executes 13→15, sweep
     can only ADD frames, never cut sensitivity.
 
   Track-Before-Detect (multi-frame confirm — DB scan AND sweep):
-    When no single-frame candidate passed Steps 1-12 (and no gate-cleared
-    peak was shape-rejected — the user's verdict is final) and
-    waterfall_history_ holds >= TBD_MIN_FRAMES (3) of the last HISTORY_DEPTH
-    (8) frames at this frequency (see sweep_tbd_pass()):
+    MAR HARD FLOOR (2026-12, user decision): TBD is now an ABOVE-GATE rescue
+    integrator only — a target that never cleared the frame's Step-3 gate can
+    never gather votes, confirm and enter the drone list below the on-screen
+    gate line. It keeps its original job minus the below-gate class: a peak
+    that clears the gate in >= TBD_MIN_FRAMES of the window but is missed by
+    the single-frame confirm in any one of them (CFAR ratio miss, RSSI-gate
+    flicker) is rescued. When no single-frame candidate passed Steps 1-12
+    (and no gate-cleared peak was shape-rejected — the user's verdict is
+    final) and waterfall_history_ holds >= TBD_MIN_FRAMES (3) of the last
+    HISTORY_DEPTH (8) frames at this frequency (see sweep_tbd_pass()):
       candidate bin = per-bin MAX envelope over the window (DC spike skipped)
-      threshold     = MAX(RSSI threshold in units, noise_floor + 6)
+      threshold     = MAX(RSSI threshold in units,
+                          noise_floor + max(TBD_MIN_ELEVATION_UNITS, gate))
         "RSSI in units" = clamp((rssi_threshold_dbm + total_gain) * 5 + 255,
         0..255) — the inverse of spectrum_value_to_dbm()
+        "gate" = THIS frame's Step-3 gate (shape_gate_margin() in DB, the
+        cfg_margin snapshot in sweep — the exact bar the single-frame chain
+        enforced this frame); TBD_MIN_ELEVATION_UNITS (5) floors only the
+        degenerate gate-0 cases (first-frame sentinel, _try contention)
       confirm       = count_above_threshold(bin, threshold) >= 3
                       AND present-now (frame age 0 also >= threshold — stale
                       history alone can never confirm)
                       AND tbd_peak_is_narrowband() (narrowband guard)
-    → The noise-relative floor (TBD_MIN_ELEVATION_UNITS = 5 units = 1.0 dB ≈
-      2.5σ of the ~2-unit noise sigma) is what makes "3 of 8 frames" a
-      NOISE-RELATIVE statement: at default Sens (−105 dBm) with gain <= 54 dB
-      the absolute RSSI term clamps to 0 units, so without the floor ANY
-      non-zero bin would count as a vote. static_assert pins the floor to
-      <= DEFAULT_SPECTRUM_MARGIN / 2 so it can never outgrow the half-gate.
+    → The MAR floor is what makes "3 of 8 frames" the SAME statement Step 3
+      makes: the vote bar and the admission bar are one expression in one
+      shelf domain. The noise-relative part (TBD_MIN_ELEVATION_UNITS under
+      the gate) still guards the gate-0 degenerate path: at default Sens
+      (−105 dBm) with gain <= 54 dB the absolute RSSI term clamps to 0
+      units, so without ANY floor "non-zero in 3 frames" would be satisfied
+      by pure noise. static_assert pins that fallback floor to
+      <= DEFAULT_SPECTRUM_MARGIN / 2 (never stricter than the historical
+      half-gate bar for the default configuration).
     → The narrowband guard is a MAR-anchored half-power walk + MinW (only
       in-frame peaks) + MaxW + a TBD-owned sideband BOTH-EDGES wideband rule
       (Step 6c parity — NOT user-configurable; TBD never runs apply_shape_
       filters()). The walk threshold is max(peak_margin/2, gate/3) above the
       p25 shelf (audit fix W2 lowered the floor from gate/2 to gate/3): the
-      gate/3 term keeps weak (below-gate) envelopes out of the noise
-      fluctuation band. NOTE: unlike Step 4/6b, this walk stays anchored at
+      gate/3 term keeps weak envelopes out of the noise fluctuation band.
+      NOTE: unlike Step 4/6b, this walk stays anchored at
       p25 — the W1 p10 demotion is scoped to apply_shape_filters() only, so
-      in a contaminated frame (Step 1) a below-gate crest sitting ON a p25
+      in a contaminated frame (Step 1) a crest sitting ON a p25
       plateau still measures its crest curvature; the BOTH-EDGES sideband
-      rule is the wideband net there. Below-gate envelopes measure only
-      their core and are untouched by the width rules.
-    → Reachable weak band: [noise + 1.2 dB, Step-3 gate), gated by
-      persistence — this is the multi-frame path the single-frame chain
-      (Steps 1-12, gate-bound) can never see.
+      rule is the wideband net there. Envelopes below the gate never reach
+      the guard at all (the floor above), so its below-gate branches are
+      vestigial — kept as defense-in-depth for the gate-0 path.
+    → Reachable band: [noise + max(1.2 dB, gate), ...], i.e. ABOVE the gate —
+      gated by persistence (3 of 8) — the single-frame chain's own class,
+      re-admitted only when CFAR/single-frame confirm flickered.
     → A-4 ANALYSIS (2026-10): there is deliberately NO flatness guard in
       the TBD path. Two candidates were evaluated and rejected as unsound:
       (a) envelope flatness (per-bin max over the waterfall window) — a
       slow-drifting narrow drone produces an OR-envelope plateau identical
       to a WiFi/BT flat-top, so any usable limit would false-reject
       legitimate slow drifters; (b) frame-domain flatness at the
-      confirmation frame — at below-gate margins (2-7 units) the 90%-bar
+      confirmation frame — at marginal heights the 90%-bar
       statistic cannot distinguish a WiFi plateau from a drone V-shape
       because the plateau's ripple is a large fraction of the margin and
       no bar separates them. The wideband holes the guard was meant to
       plug are already covered: envelope width > MaxW (110) and the
-      BOTH-EDGES sideband rule in tbd_peak_is_narrowband; above-gate
-      candidates that failed shape are vetoed by shape_rejected_after_margin
-      / shape_blocked_tbd. The mid-width (60-110 bins) below-gate flat-top
-      that passes TBD is the documented cost of the weak-signal domain —
-      the user can raise MinW above the default floor to get below-gate
+      BOTH-EDGES sideband rule in tbd_peak_is_narrowband; candidates that
+      failed shape are vetoed by shape_rejected_after_margin
+      / shape_blocked_tbd. The mid-width (60-110 bins) flat-top that passes
+      TBD is the documented cost of the integration domain —
+      the user can raise MinW above the default floor to get
       MinW enforcement (see tbd_peak_is_narrowband MinW exempt note).
 
   Step 1: Noise Floor (caller — analyze_spectrum_shape_multi / sweep loop)
@@ -957,8 +992,11 @@ below matches the scanner.cpp comments 1:1 (DB executes 13→15, sweep
   Step 5: Minimum Width
     signal_width must exceed spectrum_min_width (default 40 bins ≈ 3.13 MHz)
     → Rejects narrow noise spikes AND narrowband links (ELRS/FrSky 2-8
-      bins die at defaults; note: below-gate TBD targets are exempt
-      while MinW sits at the default floor — see tbd_peak_is_narrowband)
+      bins die at defaults; note: the below-gate TBD MinW EXEMPT branch in
+      tbd_peak_is_narrowband is now vestigial — since the 2026-12 MAR hard
+      floor a below-gate envelope never reaches the confirm threshold, so
+      only above-gate TBD targets are judged here, with MinW applied
+      exactly as Step 5 applies it)
 
   Step 6: Maximum Width
     signal_width (Step-4 fragment) AND the WHOLE emission extent (Step 6b,
@@ -1542,8 +1580,8 @@ Key BSS Structures:
 
 Key HEAP Structures (members of the heap-allocated DroneScannerUI):
   spectrum_buffer_    — ChannelSpectrum (256 bytes)
-  sweep_[4]           — SweepWindow array (~1,632 bytes: 408 B per window —
-                       240 B composite + 64 B gate verdicts + 104 B metadata,
+  sweep_[4]           — SweepWindow array (~1,640 bytes: 410 B per window —
+                       240 B composite + 64 B gate verdicts + 106 B metadata,
                        sizeof; it used to be ~2,272 B with the removed
                        composite_env[240] x 4)
   gate_verdicts_      — DroneDisplay marker set (8 x 16 B = 128 bytes)
@@ -1779,8 +1817,10 @@ width/margin frames remain user-tunable):
                                            and ≥ SHAPE_ADAPT_GATE_FLOOR+2)
   DEFAULT_SPECTRUM_MIN_WIDTH      = 40    (≈3.13 MHz — rejects narrowband
                                            control links & narrow spikes;
-                                           below-gate TBD exempt at this
-                                           floor, see Step 5 note; flatness
+                                           the below-gate TBD MinW exempt
+                                           branch is vestigial since the
+                                           2026-12 MAR floor, see Step 5
+                                           note; flatness
                                            wide-waiver follows this floor)
   DEFAULT_SPECTRUM_MAX_WIDTH      = 110   (≈8.6 MHz — A-2: AT the DB
                                             110-bin extent cap (inert in
@@ -2027,6 +2067,24 @@ WiFi — ШИРОКОПОЛОСНЫЙ сигнал (20-40+ МГц), а окно 
 ================================================================================
   END OF DOCUMENTATION
   Generated: 2026-09-06
+  Updated:   2026-12-17 (round-3 MAR admission audit: (1) TBD is now an
+             ABOVE-GATE rescue integrator only —
+             sweep_tbd_effective_threshold() floors the confirm AND both
+             frame-reachability bars at shelf + max(TBD_MIN_ELEVATION_UNITS,
+             Step-3 gate), consumed with the SAME gate by all four sites
+             (DB confirm, sweep confirm, detector reachability, UI-drain
+             reachability), so a below-gate target can never gather votes,
+             confirm and enter the drone list; (2) the magenta gate line's
+             altitude anchor moved from the chart's p15-of-EMA-max-hold
+             shelf to the band's DETECTOR shelf (slice p25 + shelf offset,
+             MIN over the pass — GateOverlay.line_shelf/line_shelf_valid,
+             per band), so the line sits exactly at the Step-3 admission
+             bar: a peak drawn under it can never have produced a track,
+             and it is not drawn at all until the shelf is measured;
+             (3) the gate-line mutex-contention fallback is the CACHED last
+             effective gate instead of the raw config Mar — at Sens
+             defaults Mar is a CAP, so raw Mar drew the line far above the
+             detector's real gate (the "detections below the line" defect))
   Updated:   2026-10-22 (defaults re-elected: MinW 60→40 (≈3.13 MHz, the
              flatness wide-waiver FLATNESS_WIDE_WAIVER_BINS follows it
              automatically), Shape score 75→100 (STRICT AND — every armed

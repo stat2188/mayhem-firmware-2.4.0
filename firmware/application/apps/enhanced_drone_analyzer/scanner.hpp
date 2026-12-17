@@ -1489,7 +1489,10 @@ public:
      *   boundary on the UI thread; blocking would stall the 60 Hz tick.
      *   0 means "contention" exclusively — the core can never return 0 for
      *   a valid config (settings clamp keeps spectrum_margin >= 5), so the
-     *   caller's raw-config fallback is unambiguous.
+     *   caller's fallback is unambiguous: it uses its CACHED last effective
+     *   gate (round-3 — never the raw config value, which at Sens defaults
+     *   is a CAP far above the detector's real gate), and only a cold cache
+     *   yields 0 = no line drawn.
      * @note Stack: ~8 B. No heap, no FP, no blocking.
      */
     [[nodiscard]] uint8_t shape_gate_display_try() const noexcept;
@@ -1519,8 +1522,8 @@ public:
      *   integrator loses its vote.
      * @note Contention is FAIL-OPEN in the sensitivity direction: the returned
      *   0 is floored by sweep_tbd_effective_threshold() inside the caller
-     *   (noise_floor + TBD_MIN_ELEVATION_UNITS), so a contended read can only
-     *   ever ADD frames to the integrator, never drop them.
+     *   (noise_floor + max(TBD_MIN_ELEVATION_UNITS, gate)), so a contended
+     *   read can only ever ADD frames to the integrator, never drop them.
      * @note Stack: ~8 B. No heap, no FP.
      */
     [[nodiscard]] uint8_t sweep_tbd_threshold_units_try() const noexcept;
@@ -2907,6 +2910,15 @@ private:
      *       max over frames, so noise inflation stays inside the same
      *       fluctuation band the MAR anchoring was tuned for (max over 8 frames
      *       of ~2-unit noise sigma stays below the gate/3 anchor elevation).
+     * @note SCOPE (2026-12 MAR hard floor): every envelope that reaches this
+     *       guard now sits AT or ABOVE the gate — sweep_tbd_effective_threshold
+     *       floors the confirm threshold at shelf + max(TBD_MIN_ELEVATION_UNITS,
+     *       gate), so the below-gate branches described below (gate/3 anchor
+     *       floor, MinW exempt) are reachable only through the gate-0
+     *       degenerate path (first-frame sentinel / _try contention). They
+     *       stay as defense-in-depth so the guard remains TOTAL for every
+     *       input, but the class they were tuned for (below-gate weak-signal
+     *       confirmations) is closed by design.
      * @note MAR anchoring preserved (audit fix W2): elevation above the noise
      *       shelf is envelope_peak_margin/2 (Step 6b half-power parity),
      *       FLOORED at shape_gate_margin()/TBD_WIDTH_ANCHOR_GATE_DIV (gate/3)
@@ -2973,6 +2985,12 @@ private:
      * @param center_freq        Tune frequency of THIS frame (bin → Hz mapping).
      * @param f_min, f_max       Sweep range bounds (tracking range gate).
      * @param noise_floor        25th-percentile shelf of THIS frame (Step 1).
+     * @param gate               THIS frame's Step-3 gate (the caller's
+     *        cfg_margin snapshot — the same value the collect gate and the
+     *        shape chain consumed). Floors the confirm threshold at
+     *        shelf + max(TBD_MIN_ELEVATION_UNITS, gate): the MAR hard floor
+     *        (2026-12) that closes the below-gate admission class — TBD is
+     *        an above-gate rescue path only.
      * @param frame_total_gain   Cached LNA+VGA(+RF amp) of THIS frame.
      * @param any_peak_passed_shape Single-frame detection SUCCEEDED in this
      *        frame: the shape chain passed AND the LIVE shape peak cleared
@@ -2993,6 +3011,7 @@ private:
         FreqHz f_min,
         FreqHz f_max,
         uint8_t noise_floor,
+        uint8_t gate,
         int32_t frame_total_gain,
         bool any_peak_passed_shape,
         bool shape_blocked_tbd
@@ -3501,10 +3520,12 @@ private:
      */
     static constexpr uint8_t TBD_MIN_FRAMES = 3;
     // TBD confirm threshold = max(RSSI threshold (Sens), noise_floor +
-    // TBD_MIN_ELEVATION_UNITS) — ONE derivation, in
+    // max(TBD_MIN_ELEVATION_UNITS, Step-3 gate)) — the MAR hard floor
+    // (2026-12): the vote bar IS the frame's admission bar, so a below-gate
+    // target never confirms. ONE derivation, in
     // sweep_sensitivity.hpp::sweep_tbd_effective_threshold(), consumed by the
-    // DB confirm gate, the sweep confirm gate and the sweep frame gate
-    // (sweep_tbd_frame_reachable). The historical TBD_THRESHOLD_MARGIN
+    // DB confirm gate, the sweep confirm gate and BOTH frame-reachability
+    // gates (sweep_tbd_frame_reachable). The historical TBD_THRESHOLD_MARGIN
     // (= 10, "half of spectrum margin") was dead code; that gap is closed by
     // the noise-relative floor in constants.hpp. The narrowband guard's width
     // elevation stays anchored to shape_gate_margin() inside

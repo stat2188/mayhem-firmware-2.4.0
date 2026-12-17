@@ -188,6 +188,14 @@ private:
     size_t db_entry_count_{0};
     FreqHz last_tuned_freq_{0};  // exact freq radio was tuned to when FFT was captured
     bool skip_next_fft_{false};  // skip first FFT after sweep entry (may be stale)
+    // Contention fallback cache for the EFFECTIVE Step-3 gate: the last non-0
+    // value shape_gate_display_try() returned (build_gate_overlay). Used only
+    // while the DATA_MUTEX is contended — the raw config value must NOT be the
+    // fallback (at Sens defaults Mar is a CAP: raw Mar draws the gate line far
+    // above the detector's real admission bar, the round-3 "detections below
+    // the line" defect). Cold cache (0) → margin_gate 0 → no line, honest.
+    // SRAM: 1 B.
+    uint8_t last_effective_gate_{0};
 
     // Reusable buffer to prevent stack overflow in message handler
     // ChannelSpectrum is 256 bytes - moved from local stack to BSS
@@ -216,8 +224,8 @@ private:
 
     /**
      * @brief Encapsulates all state for a single sweep window (Meyers: replace duplication with data)
-     * @note SRAM: composite 240 B + gate verdicts 65 B + 104 B metadata
-     *       = 408 B per window (sizeof) → 1,632 B for MAX_SWEEP_WINDOWS (4).
+     * @note SRAM: composite 240 B + gate verdicts 65 B + 106 B metadata
+     *       = 410 B per window (sizeof) → 1,640 B for MAX_SWEEP_WINDOWS (4).
      * @note Stored in `sweep_[]`, a member of this view — and the view itself is
      *       heap-allocated (view_factory.hpp `new T`), so these bytes are heap,
      *       NOT .bss. .bss and the heap share one arena (__heap_base__ = _end),
@@ -240,6 +248,20 @@ private:
         // per window (260 B total), replacing a 960 B envelope buffer.
         std::array<GateVerdict, GATE_VERDICTS_PER_WINDOW> gate_verdicts{};
         uint8_t gate_verdict_count{0};
+        // GATE-LINE ANCHOR — this window's DETECTOR shelf (compute_slice_shelf
+        // + sweep_shelf_offset), accumulated as the MINIMUM over the pass and
+        // handed to DroneDisplay with the verdicts (push_gate_verdicts →
+        // GateOverlay::line_shelf). The gate line is drawn margin_gate units
+        // above it, i.e. at the detector's real admission bar: min() over the
+        // pass makes the line a LOWER bound of every frame's bar, so a peak
+        // under the line can never have been admitted (round-3 fix — the old
+        // chart-shelf anchor, p15 of the EMA max-hold persist, sat above the
+        // slice p25 by the max-hold bias and let below-line peaks into the
+        // list). valid = false until the first evaluated slice of the pass;
+        // the renderer draws NO line while invalid (never guess an anchor).
+        // SRAM: 2 B per window (8 B total), inside the 256 B metadata budget.
+        uint8_t gate_line_shelf{0};
+        bool gate_line_shelf_valid{false};
         FreqHz f_min{0};
         FreqHz f_max{0};
         FreqHz f_center{0};
@@ -437,17 +459,26 @@ private:
     /**
      * @brief Snapshot the shape-chain gate limits the detector is using.
      * @return GateOverlay built from g_workspace_cfg + the scanner's
-     *         EFFECTIVE Step-3 margin (shape_gate_display_try — UNCAPPED,
-     *         raw-config fallback on mutex contention) plus the gate_mode
-     *         that says which law produced it. 0 in every field the snapshot
-     *         cannot determine = that gate is off, per GateOverlay contract.
+     *         EFFECTIVE Step-3 margin (shape_gate_display_try — UNCAPPED)
+     *         plus the gate_mode that says which law produced it, plus the
+     *         per-band line anchor (line_shelf/line_shelf_valid: each
+     *         displayed band's MIN detector shelf over the pass, the
+     *         altitude the gate line is drawn at). 0 in every field the
+     *         snapshot cannot determine = that gate is off, per GateOverlay
+     *         contract; on margin-gate mutex contention the CACHED last
+     *         effective gate is used (never the raw config value — at Sens
+     *         defaults Mar is a CAP, so raw Mar would draw a line far above
+     *         the detector's real admission bar), and only a cold cache
+     *         (no effective gate ever read) yields 0 = no line.
      * @note  Single source of truth for BOTH consumers: the verdict chain
      *        (evaluate_gate_verdicts) and the renderer (set_gate_overlay →
      *        the Step-3 floor line), so a limit can never be enforced by one
      *        and drawn by the other with different numbers.
-     * @note  Cost: one mutex try-lock + 8 byte moves. Stack: ~8 B.
+     * @note  Cost: one mutex try-lock + 8 byte moves. Stack: ~16 B.
+     * @note  Non-const: refreshes last_effective_gate_ (the contention
+     *        fallback cache) on every successful read.
      */
-    [[nodiscard]] GateOverlay build_gate_overlay() const noexcept;
+    [[nodiscard]] GateOverlay build_gate_overlay() noexcept;
 
     /**
      * @brief Push the displayed pair's accumulated gate verdicts to DroneDisplay.
@@ -530,8 +561,8 @@ private:
     // above only counts the two intentional arrays, so a future per-frame
     // scratch (the classic regression here: a 240-256 B envelope/lookaside
     // buffer inside SweepWindow) would sail past it. sizeof(SweepWindow) today
-    // is 408 B (240 composite + 64 verdicts + 104 metadata — eight u64 FreqHz
-    // fields drive the alignment); the
+    // is 410 B (240 composite + 64 verdicts + 106 metadata — eight u64 FreqHz
+    // fields drive the alignment, +2 B for the gate-line anchor pair); the
     // 256 B of metadata headroom below is enough for real fields and small
     // enough that re-adding one scratch buffer fails the build.
     static_assert(sizeof(SweepWindow) <=

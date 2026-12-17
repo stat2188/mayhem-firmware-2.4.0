@@ -899,6 +899,16 @@ private:
             band.glyph_log.count = 0;
             return;
         }
+        // GATE-LINE ANCHOR (round-3): per band, the DETECTOR shelf the band's
+        // verdicts were judged against (GateOverlay::line_shelf) — NOT the
+        // chart's own p15-persist shelf, which runs hot by the max-hold bias
+        // and drew the line above the real admission bar. band_idx_ is fixed
+        // at construction (0 = upper band, 1 = lower band) and mirrors the
+        // window slot push_gate_verdicts() filled from. Invalid bit → the
+        // renderer draws markers but no line (never guess an anchor).
+        const uint8_t bi = static_cast<uint8_t>(band.band_idx_ & 1u);
+        const bool shelf_ok =
+            ((gate_overlay_.line_shelf_valid >> bi) & 1u) != 0;
         render_gate_activity(
             painter,
             gate_verdicts_.data(),
@@ -908,6 +918,8 @@ private:
             noise_floor,
             gate_overlay_.margin_gate,
             gate_overlay_.gate_mode,
+            shelf_ok ? gate_overlay_.line_shelf[bi] : uint8_t{0},
+            shelf_ok,
             composite,
             composite_size,
             smooth_radius_,
