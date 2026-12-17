@@ -612,7 +612,21 @@ The EDA follows the standard Mayhem UI pattern:
     │                                      selects BigFrequency's glyph scale:
     │                                      >= 52 px = legacy full size, else
     │                                      half (16x26 slots). Diff render —
-    │                                      only changed digits touch SPI.
+    │                                      only changed digits touch SPI. Its
+    │                                      block is centred on the screen
+    │                                      (x 62..177) and its full-redraw erase
+    │                                      is bounded to that band.
+    ├── SlotCounter slot_counter_avail_   — GREEN framed counter, LEFT flank of the
+    │                                      readout row (x 0..61): free detection
+    │                                      slots (MAX_TRACKED_DRONES - tracked).
+    │                                      Same ui::seg glyph font / 16x26 slots
+    │                                      as the frequency; repaints only on change.
+    ├── SlotCounter slot_counter_seen_    — RED framed counter, RIGHT flank
+    │                                      (x 178..239): observed detections inside
+    │                                      the scanner (tracked_count). Fed from
+    │                                      refresh_ui()'s 10 Hz slow tick; the two
+    │                                      counters tile the row with the readout
+    │                                      so no pixel of rows 16..41 is unpainted.
     ├── DroneDisplay drone_display_      — spectrum + drone list + waterfall
     ├── Labels labels_                   — LNA/VGA/AMP labels
     ├── LNAGainField field_lna_          — LNA gain control

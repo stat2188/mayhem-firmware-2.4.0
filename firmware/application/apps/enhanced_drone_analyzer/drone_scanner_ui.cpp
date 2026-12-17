@@ -504,6 +504,8 @@ DroneScannerUI::DroneScannerUI(NavigationView& nav) noexcept
         &labels_cyc_,
         &field_rssi_dec_cyc_,
         &big_display_,
+        &slot_counter_avail_,
+        &slot_counter_seen_,
         &drone_display_,
         &button_start_stop_,
         &button_mode_,
@@ -1033,6 +1035,11 @@ DroneScannerUI::DroneScannerUI(NavigationView& nav) noexcept
     field_shelf_offset_.set_value(
         static_cast<int32_t>(g_workspace_cfg.sweep_shelf_offset), false);
     drone_display_.set_shelf_offset(g_workspace_cfg.sweep_shelf_offset);
+
+    // SLOT COUNTERS initial sync: the scanner singleton can outlive this
+    // view (app re-entry while drones are still tracked), so without this
+    // the counters would show 25/0 until the first 100 ms slow tick.
+    update_slot_counters(scanner_ptr_->get_tracked_count());
 }
 
 DroneScannerUI::~DroneScannerUI() noexcept {
@@ -1271,6 +1278,17 @@ void DroneScannerUI::bigdisplay_update(BigDisplayColor color) noexcept {
     big_display_.set(freq);
 }
 
+void DroneScannerUI::update_slot_counters(size_t tracked_count) noexcept {
+    // Clamp: the scanner invariant is tracked_count_ <= MAX_TRACKED_DRONES,
+    // but a display must saturate, never render garbage, if a future
+    // invariant break ever feeds it more. Green = slots still free,
+    // red = slots occupied by live detections (see slot_counter.hpp).
+    const uint8_t observed = static_cast<uint8_t>(
+        (tracked_count > MAX_TRACKED_DRONES) ? MAX_TRACKED_DRONES : tracked_count);
+    slot_counter_seen_.set(observed);
+    slot_counter_avail_.set(static_cast<uint8_t>(MAX_TRACKED_DRONES - observed));
+}
+
 void DroneScannerUI::refresh_ui() noexcept {
     // Alert/error timer expiry: the TIMERS are polled here (never in
     // paint() — that would need a repaint every frame), but clearing the
@@ -1401,6 +1419,14 @@ void DroneScannerUI::refresh_ui() noexcept {
             }
         }
 
+        // SLOT COUNTERS (rows 16..41): one TRY-LOCK per slow tick (10 Hz),
+        // read ONCE here and shared with the TRACKING status text below so
+        // the counters and the status line can never disagree within a
+        // tick. set() no-ops on an unchanged value, so a stable count
+        // costs one uint8 compare and zero SPI transfers.
+        const size_t tracked_now = scanner_ptr_->get_tracked_count();
+        update_slot_counters(tracked_now);
+
         // Update status text based on state and database status
         // Always show database entry count so user can verify DB changed after Load
 
@@ -1426,10 +1452,10 @@ void DroneScannerUI::refresh_ui() noexcept {
                         // fresher detection — tracked_count_ did NOT change, so
                         // without this hint the operator would not see it.
                         snprintf(refresh_status_buf_, sizeof(refresh_status_buf_), "Evict %lu (%lu)",
-                                 (unsigned long)scanner_ptr_->get_tracked_count(), (unsigned long)db_entry_count_);
+                                 (unsigned long)tracked_now, (unsigned long)db_entry_count_);
                     } else {
                         snprintf(refresh_status_buf_, sizeof(refresh_status_buf_), "Track %lu (%lu)",
-                                 (unsigned long)scanner_ptr_->get_tracked_count(), (unsigned long)db_entry_count_);
+                                 (unsigned long)tracked_now, (unsigned long)db_entry_count_);
                     }
                     drone_display_.set_status_text(refresh_status_buf_);
                     break;

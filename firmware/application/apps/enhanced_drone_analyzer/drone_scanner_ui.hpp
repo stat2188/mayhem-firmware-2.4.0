@@ -17,6 +17,7 @@
 #include "drone_types.hpp"
 #include "constants.hpp"
 #include "static_labels.hpp"
+#include "slot_counter.hpp"
 #include "scanner.hpp"
 #include "scanner_thread.hpp"
 #include "drone_display.hpp"
@@ -75,6 +76,24 @@ private:
     // below, i.e. to the scan-window panels (spectrum + per-window
     // waterfalls), NOT to the drone list.
     static constexpr uint16_t BIG_FREQUENCY_H = 26;
+    // FLANKING SLOT COUNTERS (rows 16..41, tiling the row around the
+    // readout block). BigFrequency paints its 7-slot block centred on
+    // screen_width: block_w = 7 * 16 + 4 = 116 px at the compact scale-1
+    // band -> the block owns x in [62, 178] of the row (BigFrequency::
+    // slot_x in ui_widget.cpp; its full-block erase is bounded to the
+    // same band). Everything OUTSIDE that band in the row is free, and
+    // the two SlotCounter instances tile it EXACTLY — left [0, 62), right
+    // [178, 240) on the 240 px screen — so no pixel of rows 16..41 is
+    // ever left unpainted: DroneScannerUI::paint() fills no background
+    // and no other widget owns these rows (the disjoint tiling is also
+    // what makes paint ORDER between the counters and the readout
+    // irrelevant). Assumes screen_width == DISPLAY_WIDTH, the app-wide
+    // 240 px contract every DISPLAY_WIDTH rect here already makes.
+    static constexpr uint16_t FREQ_BLOCK_W = 7 * 16 + 4;                // 116
+    static constexpr uint16_t FREQ_BLOCK_X = (DISPLAY_WIDTH - FREQ_BLOCK_W) / 2;  // 62
+    static constexpr uint16_t SLOT_COUNTER_LEFT_W = FREQ_BLOCK_X;       // 62
+    static constexpr uint16_t SLOT_COUNTER_RIGHT_X = FREQ_BLOCK_X + FREQ_BLOCK_W; // 178
+    static constexpr uint16_t SLOT_COUNTER_RIGHT_W = DISPLAY_WIDTH - SLOT_COUNTER_RIGHT_X;  // 62
     // Display panel: directly under the readout (16 + 26 = 42) and still
     // ending at row 274, the alert strip's top edge — so the alert strip
     // (274..283) and the button row (284..311) do not move.
@@ -94,6 +113,20 @@ private:
     RxRadioState radio_state_{ReceiverModel::Mode::SpectrumAnalysis};
 
     ui::BigFrequency big_display_;
+
+    // SLOT COUNTERS flanking the readout (rows 16..41, geometry constants
+    // above). Green LEFT = tracker slots still free (MAX_TRACKED_DRONES -
+    // tracked), red RIGHT = slots occupied by live detections (the
+    // scanner's tracked_count_). Theme fg_green / fg_red are the same
+    // styles bigdisplay_update() picks for the readout's green/red
+    // states, so the row reads as one instrument.
+    SlotCounter slot_counter_avail_{
+        {0, BIG_FREQUENCY_Y, SLOT_COUNTER_LEFT_W, BIG_FREQUENCY_H},
+        Theme::getInstance()->fg_green->foreground,
+        static_cast<uint8_t>(MAX_TRACKED_DRONES)};  // all slots free until proven otherwise
+    SlotCounter slot_counter_seen_{
+        {SLOT_COUNTER_RIGHT_X, BIG_FREQUENCY_Y, SLOT_COUNTER_RIGHT_W, BIG_FREQUENCY_H},
+        Theme::getInstance()->fg_red->foreground};  // initial 0: nothing observed yet
 
     HardwareController* hardware_ptr_{nullptr};
     DatabaseManager* database_ptr_{nullptr};
@@ -208,6 +241,11 @@ private:
     DroneDisplay drone_display_{{0, DISPLAY_Y, DISPLAY_WIDTH, DISPLAY_H}};
 
     void bigdisplay_update(BigDisplayColor color) noexcept;
+    // Slot counters: one shared tracked-count snapshot -> the (available,
+    // observed) display pair. The count is a PARAMETER so the 10 Hz slow
+    // tick reads the scanner exactly once and the counters and the
+    // TRACKING status text can never disagree within a tick.
+    void update_slot_counters(size_t tracked_count) noexcept;
     void refresh_ui() noexcept;
     void apply_agc(const uint8_t* spectrum_data) noexcept;
     void on_channel_spectrum(const ChannelSpectrum& spectrum) noexcept;

@@ -289,14 +289,59 @@ class LiveDateTime : public Widget {
 };
 
 /**
+ * 7-segment glyph data shared by BigFrequency AND the app-local slot
+ * counters (enhanced_drone_analyzer/slot_counter.hpp). ONE definition,
+ * both displays: a glyph-shape or slot-size change can never visually
+ * desynchronize the frequency readout from the counters that flank it.
+ * constexpr => Flash only (the pre-refactor per-instance tables cost
+ * ~67 B of SRAM for EVERY widget instance).
+ */
+namespace seg {
+// Glyph bitmaps (bit s selects UNIT[s]). Index 10 = '-' (dash).
+constexpr uint8_t FONT[11] = {
+    0b00111111,  // 0: ABCDEF
+    0b00000110,  // 1: AB
+    0b01011011,  // 2: ABDEG
+    0b01001111,  // 3: ABCDG
+    0b01100110,  // 4: BCFG
+    0b01101101,  // 5: ACDFG
+    0b01111101,  // 6: ACDEFG
+    0b00000111,  // 7: ABC
+    0b01111111,  // 8: ABCDEFG
+    0b01101111,  // 9: ABCDFG
+    0b01000000,  // -: G
+};
+
+// Unit slot box (scale 1). Doubling the rectangles reproduces the legacy
+// 32 x 52 table exactly, so scale 2 is pixel-identical to the original
+// widget and scale 1 is its true half.
+constexpr Dim SLOT_W = 16;
+constexpr Dim SLOT_H = 26;
+
+// Segment rectangles inside ONE unit slot.
+constexpr Rect UNIT[7] = {
+    {{2, 0}, {10, 2}},   // A: top
+    {{12, 2}, {2, 10}},  // B: top-right
+    {{12, 14}, {2, 10}}, // C: bottom-right
+    {{2, 24}, {10, 2}},  // D: bottom
+    {{0, 14}, {2, 10}},  // E: bottom-left
+    {{0, 2}, {2, 10}},   // F: top-left
+    {{2, 12}, {10, 2}},  // G: middle
+};
+}  // namespace seg
+
+/**
  * @brief Full-width 7-segment frequency readout, format "GMMM.KKK".
  *
  * RENDERING CONTRACT (diff render — no full-strip repaint per frame):
  *  - paint() recomputes the glyph for each of the 7 slots and redraws ONLY
  *    the slots whose glyph (or the block offset / colors) actually changed.
  *    A stable frequency costs 7 integer compares and ZERO SPI transfers.
- *  - A full-strip erase happens only when the leading-blank count changed
- *    (the block re-centers) or the theme/style color changed.
+ *  - A full-block erase happens only when the leading-blank count changed
+ *    (the block re-centers) or the theme/style color changed. It erases
+ *    ONLY this widget's centred 7-slot band, never the whole screen row —
+ *    row neighbours (the EDA slot counters) tile the flanks and must
+ *    survive it.
  *  - on_show() invalidates the cache when the widget re-enters the paint
  *    traversal, because the pixels underneath can no longer be trusted.
  *  This is what stops the 60 Hz flicker: the old implementation erased
@@ -347,10 +392,12 @@ class BigFrequency : public Widget {
     static constexpr uint8_t LEADING_BLANK_MAX = 3;  // only G/M/M may blank out
     static constexpr uint8_t dot_slot = 3;           // dot is drawn after this slot
 
-    // UNIT geometry (scale_ == 1) — exactly half of the legacy 32 x 52 slot,
-    // so scale_ == 2 reproduces the old pixel layout bit for bit.
-    static constexpr Dim unit_digit_width = 16;
-    static constexpr Dim unit_height = 26;
+    // UNIT geometry (scale_ == 1) — aliases of the shared ui::seg tables
+    // (single source for every 7-segment consumer), exactly half of the
+    // legacy 32 x 52 slot, so scale_ == 2 reproduces the old pixel layout
+    // bit for bit.
+    static constexpr Dim unit_digit_width = seg::SLOT_W;
+    static constexpr Dim unit_height = seg::SLOT_H;
     static constexpr Dim unit_dot_gap = 4;
     static constexpr Coord unit_dot_offset_x = 17;
     static constexpr Coord unit_dot_offset_y = 24;

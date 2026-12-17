@@ -335,6 +335,7 @@ set(CPPSRC
 	apps/enhanced_drone_analyzer/static_labels.cpp
 	apps/enhanced_drone_analyzer/scanner_thread.cpp
 	apps/enhanced_drone_analyzer/settings_manager.cpp
+	apps/enhanced_drone_analyzer/slot_counter.cpp
 	apps/enhanced_drone_analyzer/spectrum_preview_widget.cpp
 	apps/enhanced_drone_analyzer/sweep_keypad.cpp
 	apps/enhanced_drone_analyzer/sweep_processor.cpp

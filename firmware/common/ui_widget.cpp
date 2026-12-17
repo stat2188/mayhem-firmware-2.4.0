@@ -531,38 +531,9 @@ void LiveDateTime::set_seconds_enabled(bool new_value) {
 
 /* BigFrequency **********************************************************/
 
-namespace {
-
-// 7-segment glyph bitmaps (bit s selects segments_unit[s]). constexpr =>
-// Flash: the old per-instance arrays cost ~67 B of SRAM for EVERY widget.
-constexpr uint8_t segment_font[11] = {
-    0b00111111,  // 0: ABCDEF
-    0b00000110,  // 1: AB
-    0b01011011,  // 2: ABDEG
-    0b01001111,  // 3: ABCDG
-    0b01100110,  // 4: BCFG
-    0b01101101,  // 5: ACDFG
-    0b01111101,  // 6: ACDEFG
-    0b00000111,  // 7: ABC
-    0b01111111,  // 8: ABCDEFG
-    0b01101111,  // 9: ABCDFG
-    0b01000000   // -: G
-};
-
-// Segment rectangles for ONE scale unit (slot box 16 x 26). Doubling them
-// reproduces the legacy 32 x 52 table exactly, so scale_ == 2 is pixel
-// identical to the original widget and scale_ == 1 is its true half.
-constexpr Rect segments_unit[7] = {
-    {{2, 0}, {10, 2}},   // A: top
-    {{12, 2}, {2, 10}},  // B: top-right
-    {{12, 14}, {2, 10}}, // C: bottom-right
-    {{2, 24}, {10, 2}},  // D: bottom
-    {{0, 14}, {2, 10}},  // E: bottom-left
-    {{0, 2}, {2, 10}},   // F: top-left
-    {{2, 12}, {10, 2}},  // G: middle
-};
-
-}  // namespace
+// NOTE: the 7-segment tables (segment_font / segments_unit) moved to
+// ui_widget.hpp as ui::seg — shared with the EDA slot counters so the
+// frequency readout and the counters render from ONE glyph definition.
 
 BigFrequency::BigFrequency(
     Rect parent_rect,
@@ -640,10 +611,10 @@ void BigFrequency::paint_slot(
     // Stack: 8 B. Segment rects are scaled from the unit table at draw
     // time — no per-instance geometry, no heap, no FP.
     if (glyph < GLYPH_BLANK) {
-        uint8_t segment_def = segment_font[glyph];
+        uint8_t segment_def = seg::FONT[glyph];
         for (uint8_t s = 0; s < 7; ++s) {
             if ((segment_def & 1U) != 0) {
-                const Rect& u = segments_unit[s];
+                const Rect& u = seg::UNIT[s];
                 painter.fill_rectangle(
                     {{static_cast<Coord>(x + u.location().x() * scale_),
                       static_cast<Coord>(y + u.location().y() * scale_)},
@@ -718,9 +689,24 @@ void BigFrequency::paint(Painter& painter) {
         (background.v != rendered_background_.v);  // theme switch guard
 
     if (full_redraw) {
-        // Full strip erase + all slots (first paint, block shift, color).
+        // Full-block erase + all slots (first paint, block shift, color).
+        // Erase exactly the band THIS widget owns — not the whole screen
+        // row. The 7-slot block is centred on screen_width and is widest
+        // at leading_blank == 0: blanking slides the visible run toward
+        // the centre (visible_left = (screen_width - block_w + blank_w)/2
+        // >= block_left, visible_right = (screen_width + block_w -
+        // blank_w)/2 <= block_left + block_w), so {block_left, block_w}
+        // contains every pixel ANY blank state could ever have drawn here.
+        // Neighbours that share the readout row — the EDA slot counters in
+        // [0, block_left) and (block_left + block_w, screen_width) — must
+        // survive a digit-count / colour / on_show full redraw; the old
+        // screen_width-wide erase blanked them until their next repaint.
+        const Dim block_w = static_cast<Dim>(
+            (SLOT_COUNT * unit_digit_width + unit_dot_gap) * scale_);
+        const Coord block_left = static_cast<Coord>(
+            (static_cast<Coord>(screen_width) - block_w) / 2);
         painter.fill_rectangle(
-            {{0, y}, {screen_width, disp_h}},
+            {{block_left, y}, {block_w, disp_h}},
             background);
 
         for (uint8_t slot = 0; slot < SLOT_COUNT; ++slot) {
