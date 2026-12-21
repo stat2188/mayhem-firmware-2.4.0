@@ -19,6 +19,10 @@
 #include "spectral_kurtosis.hpp"
 #include "adaptive_threshold.hpp"
 #include "spectrum_envelope.hpp"
+// PHASE 3.1: ShapeRejectList (detector reject publication) + its matching
+// rules live in the host-clean single-author header — see the static_assert
+// tying SHAPE_REJECT_LIST_CAP to CFAR_MAX_CONCURRENT_PEAKS below.
+#include "shape_gate_logic.hpp"
 
 namespace drone_analyzer {
 
@@ -283,6 +287,22 @@ constexpr size_t CFAR_MIN_PEAK_SEPARATION = 10;
  * @brief Maximum concurrent CFAR detections per spectrum frame.
  */
 constexpr size_t CFAR_MAX_CONCURRENT_PEAKS = 8;
+
+// PHASE 3.1: the per-frame reject publication (shape_gate_logic.hpp) holds
+// at most one record per CFAR peak — the header layer that defines the list
+// cannot see this constant (scanner.hpp pulls ch.h), so the cap is tied here
+// where both are visible. A raise of CFAR_MAX_CONCURRENT_PEAKS must widen
+// SHAPE_REJECT_LIST_CAP or this assert fails the build.
+static_assert(SHAPE_REJECT_LIST_CAP == CFAR_MAX_CONCURRENT_PEAKS,
+    "SHAPE_REJECT_LIST_CAP must hold one record per concurrent CFAR peak");
+// PHASE 3.1 uniqueness rule: the matcher tolerance must stay STRICTLY under
+// half the CFAR peak separation, so a mirrored candidate can never sit
+// within tolerance of two published records — match_shape_reject's
+// nearest-wins would otherwise depend on record order. Both constants are
+// visible here, neither in shape_gate_logic.hpp (the tolerance's home) nor
+// in the host tests alone.
+static_assert(2 * SHAPE_REJECT_MATCH_TOL < CFAR_MIN_PEAK_SEPARATION,
+    "SHAPE_REJECT_MATCH_TOL must keep detector records uniquely matchable");
 
 /**
  * @brief Keep the K strongest candidates during a linear scan (in-place top-K).
@@ -1858,6 +1878,14 @@ public:
      * @param center_freq Current slice center frequency
      * @param f_min Minimum frequency of sweep range (0 = no range check)
      * @param f_max Maximum frequency of sweep range (0 = no range check)
+     * @param out_rejects Optional PHASE 3.1 publication (nullptr = no
+     *        consumer): cleared to empty on EVERY call first, then filled
+     *        with this frame's MIRROR-SILENT shape rejects (score combine,
+     *        Step 12 kurtosis — the two paths the UI gate mirror cannot
+     *        re-derive, see shape_gate_logic.hpp). Pass nullptr from the
+     *        FIFO drain path; the overlay path passes a stack-local list
+     *        and reads it immediately after this call returns — the
+     *        records live exactly one frame, in the caller's frame.
      * @note Peak detection (CFAR or fixed threshold) AND shape analysis both
      *       run on RAW FFT bins. The former LG-reordered-buffer shape path was
      *       removed: its wrap seam placed the two band edges adjacent, merging
@@ -1878,7 +1906,8 @@ public:
         const ChannelSpectrum& spectrum,
         FreqHz center_freq,
         FreqHz f_min = 0,
-        FreqHz f_max = 0
+        FreqHz f_max = 0,
+        ShapeRejectList* out_rejects = nullptr
     ) noexcept;
 
     /**
@@ -2522,18 +2551,22 @@ private:
         uint8_t noise_floor
     ) noexcept;
 
-    // Forward declaration — full definition in the EMISSION EXTENT section below.
-    struct SignalExtent;
-
     /**
-     * @brief Similarity verdict bookkeeping of ONE successful apply_shape_filters() run.
+     * @brief Shape verdict bookkeeping of ONE apply_shape_filters() run.
      * @note Records ONLY the SIMILARITY group (Steps 7/9/10/11/12). The
      *       HARD envelope (Steps 3/5/6/6b/6c/8) is a scalar gate that keeps
      *       its early return, so on any path that reaches the publication
      *       point it has already passed by construction — carrying it would
      *       be state with no reader (zero-overhead principle).
-     * @note Published ONLY when apply_shape_filters() returns true — the same
-     *       success-only contract as out_extent (audit invariant F3).
+     * @note Published when apply_shape_filters() returns true — the same
+     *       success-only contract as out_extent (audit invariant F3) — and,
+     *       since PHASE 3.1/3.2, ALSO at the FOUR reject-publication sites
+     *       (Step 6b/6c, kurtosis, score combine): those hand back a FRESH
+     *       instance carrying ONLY reject_step (field doc below), so the
+     *       success-branch readers (DB similarity_pct) keep their
+     *       no-stale-read invariant and a failure reader must consult
+     *       reject_step, never a similarity field. Every other false return
+     *       leaves the caller's loop-scoped instance untouched.
      * @note ARMING IS INFORMATIVE (audit D-ARM): sim_armed records steps
      *       that both RAN and were structurally capable of REJECTING — a
      *       step whose limit sits in its documented no-op regime (Sharp in
@@ -2549,6 +2582,23 @@ private:
     struct ShapeVerdict {
         uint16_t sim_armed{0};  ///< Bitmask of informative, rejecting-capable similarity steps
         uint16_t sim_pass{0};   ///< Subset of sim_armed: steps that agreed
+        /** @brief PHASE 3.1/3.2 (2026-12-19/20): ShapeGateBit display SLOT
+         *  of the step that rejected — SHAPE_SLOT_SCORE (12),
+         *  SHAPE_SLOT_KURTOSIS (11), or (PHASE 3.2) SHAPE_SLOT_MAXW (2)
+         *  for the Step 6b/6c width sub-rules — or SHAPE_REJECT_NONE
+         *  (0xFF) when not recorded. apply_shape_filters() writes it
+         *  TOGETHER with *out_verdict at exactly those failure sites (the
+         *  only extension of the F3 success-only contract, and only for
+         *  this field's consumers); every other reject keeps the sentinel,
+         *  because the mirror paints the Step 3..11 fragment chain from
+         *  its own chain. The 6b/6c sites publish EVEN THOUGH the mirror
+         *  now runs both sub-rules (PHASE 3.2): the mirror walks RAW bins
+         *  and the p25 shelf while the detector walks the envelope and the
+         *  demoted width_floor, so the detector's outcome is the authority
+         *  — see shape_gate_logic.hpp for the one-directional publication
+         *  rule.
+         */
+        uint8_t reject_step{SHAPE_REJECT_NONE};
 
         /**
          * @brief Share of agreeing similarity steps, clamped to 0..100.
@@ -2648,11 +2698,14 @@ private:
      *        satisfies it at EVERY sweep position. DB scan passes false
      *        (VTX drift may sit at the DB window edge BY DESIGN — see
      *        SWEEP_SLICE_BW notes).
-     * @param out_verdict Optional. When non-null and the function returns true,
-     *        receives the similarity-score bookkeeping (see ShapeVerdict).
-     *        Sweep leaves it null: it has no Step-13 arming and no
-     *        ShapeDetection to attach the score to, so a local instance
-     *        would be state with no reader.
+     * @param out_verdict Optional. When non-null, receives the verdict
+     *        bookkeeping (see ShapeVerdict): the full similarity score on a
+     *        true return, and — PHASE 3.1/3.2 — reject_step alone at the
+     *        four publication sites on a false return. Sweep passes a
+     *        loop-scoped local instance (PHASE 3.1): it has no Step-13
+     *        arming and no ShapeDetection to attach a score to, but the
+     *        per-frame reject publication feeds the gate overlay's
+     *        ShapeRejectList.
      * @param shape_data Optional. When non-null, the shape chain reads THIS
      *        buffer instead of spectrum.db (the opt-in spatial envelope,
      *        config_.spectrum_envelope_enabled). Must be a 256-bin buffer
@@ -2677,147 +2730,15 @@ private:
     ) noexcept;
 
     // ------------------------------------------------------------------------
-    // EMISSION EXTENT — hysteresis segmentation (where the signal STARTS and
-    // ENDS). Diamond fix for MaxW fragmentation: a wideband emission with a
-    // peak-dip-peak ripple (WiFi/BT OFDM, overlapping channels) is ONE
-    // emission, not N narrow signals.
+    // EMISSION EXTENT — moved verbatim to shape_gate_logic.hpp (PHASE 3.2,
+    // audit F4 single-author): SignalExtent, shape_emission_extent() and
+    // shape_wall_bridge() are now shared with the gate mirror
+    // (gate_activity.cpp), whose former "6b/6c not mirrored" gap was KNOWN
+    // DIVERGENCE (3). The detector call site passes its D3 gate_snapshot
+    // as the gate parameter — this member's live shape_gate_margin() read
+    // was the last mid-chain derivation the snapshot contract did not
+    // cover.
     // ------------------------------------------------------------------------
-
-    /**
-     * @brief Contiguous extent of the RF emission containing a peak.
-     * @note Inclusive bin range [left, right]. width() == 1 for a degenerate
-     *       (peak-only) extent.
-     */
-    struct SignalExtent {
-        size_t left;
-        size_t right;
-        [[nodiscard]] size_t width() const noexcept { return right - left + 1; }
-    };
-
-    /**
-     * @brief Measure the FULL emission extent around a peak (two-level
-     *        hysteresis segmentation over one frame or one envelope image).
-     * @tparam BinFn Callable size_t -> uint8_t (bin power accessor). Non-virtual,
-     *         inlined — zero-overhead abstraction. Pass a frame reader
-     *         ([data](size_t i){ return data[i]; }) or a multi-frame
-     *         OR-envelope reader for TBD.
-     * @param peak_idx     Candidate peak bin
-     * @param noise_floor  Width-anchor shelf the levels are computed from:
-     *                     the frame's p25 on a clean spectrum, the p10
-     *                     fallback in an occupied band (audit fix W1 —
-     *                     apply_shape_filters passes width_floor).
-     * @param peak_margin  Elevation of the peak above the P25 shelf in the SAME
-     *                     data (bin_value(peak_idx) - p25). Drives the
-     *                     half-power continuation anchor.
-     * @param edge_skip    Edge bins to skip (FFT_EDGE_SKIP / FFT_EDGE_SKIP_NARROW)
-     * @param has_dc_gap   true = DC spike bins (120-135) are a hard boundary —
-     *                     the walk NEVER bridges them (ADC offset energy)
-     * @return Extent [left, right]: expansion continues while bins >= the
-     *         QUARTER-POWER continuation level noise_floor +
-     *         max(peak_margin/4, gate/3) — deliberately BELOW the Step-4
-     *         fragment bar (noise + margin/3), so shallow dips the fragment
-     *         stopped at still bridge and the extent can genuinely EXCEED
-     *         the fragment. Hysteresis trim then removes outer shoulders that
-     *         never reached noise_floor + max(gate, peak_margin/2)
-     *         (half-power trim — for smooth skirts the extent therefore
-     *         still ends at the -6 dB point, keeping MaxW ≈ real bandwidth).
-     * @note QUARTER-POWER ANCHOR (audit fix D2): with the old half-power
-     *       continuation anchor, cont >= Step-4 bar always held, so the extent
-     *       was a strict SUBSET of the fragment by construction — the Step 6b
-     *       MaxW check could never fire after Step 6 and dedup recorded only
-     *       one crest of a rippled top. Quarter-power keeps
-     *       cont_elevation <= margin/3 (margin/4 < margin/3; gate/3 <= margin/3
-     *       since margin >= gate by Step 3) — STRICTLY below the fragment bar
-     *       whenever margin > gate; at margin == gate the two levels coincide,
-     *       which is behaviorally safe because Step 6 (the fragment check)
-     *       then enforces the identical MaxW verdict — while the gate/3 floor
-     *       keeps weak peaks (margin ≈ gate) out of the ~2-unit noise sigma
-     *       band; interior dips deeper than quarter-power still split the
-     *       emission (legit video+audio nulls), shallow ripples merge
-     *       (WiFi crest-to-crest).
-     * @pre peak_margin == bin_value(peak_idx) - THE P25 SHELF and
-     *      peak_margin >= shape_gate_margin() when called from
-     *      apply_shape_filters (Step 3 guarantees this). The floor parameter
-     *      may be the DEMOTED width-anchor shelf (audit fix W1: p10 in an
-     *      occupied band), i.e. <= the p25 shelf the margin was measured
-     *      from — every derived level then sits lower, the walk widens and
-     *      the trim loosens, which is the intended contaminated-frame
-     *      behavior. The trim loops are bounded by peak_idx and never extend
-     *      the extent past the peak, and the peak stays >= start_level
-     *      because start_level is computed from the same (lower or equal)
-     *      floor.
-     * @note Stack: ~24 bytes. Flash: ~140 bytes. No allocation, no float, O(n).
-     */
-    template <typename BinFn>
-    [[nodiscard]] SignalExtent emission_extent(
-        BinFn&& bin_value,
-        size_t peak_idx,
-        size_t data_size,
-        uint8_t noise_floor,
-        uint8_t peak_margin,
-        size_t edge_skip,
-        bool has_dc_gap
-    ) const noexcept {
-        // Defense-in-depth guard (mirror of tbd_peak_is_narrowband). Callers
-        // (apply_shape_filters Step 6b) guarantee validity, but data_size <=
-        // edge_skip would underflow upper_limit to SIZE_MAX and free-run the
-        // right walk out of bounds; peak_idx >= data_size would read past the
-        // buffer on the first right-walk step. Degenerate extent: width()==1 —
-        // passes any MaxW check and dedup records only the peak bin itself,
-        // so the fallback cannot over-suppress neighbouring emissions.
-        if (data_size <= edge_skip || peak_idx >= data_size) {
-            return SignalExtent{peak_idx, peak_idx};
-        }
-
-        const uint8_t gate = shape_gate_margin();
-        // Trim level: the emission must reach max(gate, −6 dB) = the
-        // HALF-POWER start of the hysteresis pair (cont_level <= start_level
-        // always: gate > gate/3). For weak peaks (peak_margin ≈ gate)
-        // half_power < gate, so this is the Step 3 gate — unchanged legacy
-        // behavior; for strong peaks the −6 dB band IS the emission.
-        // uint16 arithmetic: noise_floor (<=255) + max(peak_margin/2, gate)
-        // (<=200) cannot wrap.
-        const uint8_t half_power = static_cast<uint8_t>(peak_margin / 2);
-        const uint16_t start_level = static_cast<uint16_t>(noise_floor)
-            + ((half_power > gate) ? half_power : gate);
-        // Continuation anchor floor: gate/3 keeps weak peaks (peak_margin ≈
-        // gate) out of the noise fluctuation band (clamps guarantee gate >= 3,
-        // so gate/3 >= 1). The anchor VALUE itself is quarter-power — see the
-        // CONTINUATION ANCHOR comment below.
-        const uint8_t gate_floor = (gate >= 3) ? static_cast<uint8_t>(gate / 3) : 1;
-        // CONTINUATION ANCHOR (audit fix D2 — see @note above): quarter-power
-        // sits strictly below the Step-4 fragment bar (margin/3, /2 when
-        // very_strong) so the extent can exceed the fragment; the gate/3 floor
-        // protects weak peaks. cont_elevation <= start_elevation by
-        // construction (margin/4 <= margin/2, gate/3 <= gate), so the
-        // hysteresis pair stays ordered (cont_level <= start_level).
-        const uint8_t quarter_power = static_cast<uint8_t>(peak_margin / 4);
-        const uint8_t cont_elevation = (quarter_power > gate_floor) ? quarter_power : gate_floor;
-        const uint16_t cont_level =
-            static_cast<uint16_t>(noise_floor) + cont_elevation;
-        const size_t upper_limit = data_size - edge_skip;
-
-        SignalExtent ext{peak_idx, peak_idx};
-        while (ext.left > edge_skip) {
-            const size_t prev = ext.left - 1;
-            if (has_dc_gap && prev >= FFT_DC_SPIKE_START && prev < FFT_DC_SPIKE_END) break;
-            if (bin_value(prev) < cont_level) break;
-            --ext.left;
-        }
-        while (ext.right < upper_limit - 1) {
-            const size_t next = ext.right + 1;
-            if (has_dc_gap && next >= FFT_DC_SPIKE_START && next < FFT_DC_SPIKE_END) break;
-            if (bin_value(next) < cont_level) break;
-            ++ext.right;
-        }
-        // Hysteresis trim: an emission exists only where at least one bin
-        // reached the trim level max(gate, −6 dB). Outer shoulders that stayed
-        // between cont_level and start_level are noise shelf — trim them.
-        // Bounded: the peak itself is >= start_level (see @pre).
-        while (ext.left < peak_idx && bin_value(ext.left) < start_level) ++ext.left;
-        while (ext.right > peak_idx && bin_value(ext.right) < start_level) --ext.right;
-        return ext;
-    }
 
     /**
      * @brief Shared 11-step spectrum shape filter chain (Steps 3-11).
@@ -2853,14 +2774,19 @@ private:
      *                     Step 6/6b, a degenerate peak-only extent is written
      *                     instead (dedup must not over-suppress bypassed signals).
      * @return true if signal passes all shape filters
-     * @param out_verdict Optional. When non-null and the function returns true,
+     * @param out_verdict Optional. When non-null, receives the
      *                     receives the similarity-score bookkeeping (see
      *                     ShapeVerdict). Sens ON evaluates the similarity
      *                     steps in ONE fused pass and combines them by
       *                     shape_sim_threshold_pct; Sens OFF keeps the legacy
      *                     fail-fast ladder and reports 100 by construction
      *                     (sim_pass == sim_armed on any legacy success).
-     *                     Written ONLY on a true return (invariant F3).
+     *                     Full bookkeeping on a true return (invariant F3);
+     *                     on a false return ONLY the four publication sites
+     *                     (Step 6b/6c, kurtosis, score combine — PHASE
+     *                     3.1/3.2) write a FRESH instance carrying just
+     *                     reject_step; every other failure leaves the
+     *                     caller's instance untouched.
      * @note Stack: ~0 bytes (all state via parameters).
      * @note Shared by analyze_spectrum_shape_multi() (DB scan, direct calls)
      *       and process_spectrum_sweep() via analyze_spectrum_shape_impl()

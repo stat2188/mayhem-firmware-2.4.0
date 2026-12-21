@@ -24,7 +24,11 @@ namespace drone_analyzer {
  *   ----  -------------  ------------------------------------------
  *    0    Step 3  Margin        peak must clear the entry gate
  *    1    Step 5  Min Width     minimum emission width in bins
- *    2    Step 6  Max Width     maximum emission width in bins
+ *    2    Step 6  Max Width     maximum emission width in bins — the
+ *                              FRAGMENT (Step 6), the whole-emission
+ *                              EXTENT (6b) and the wall-to-wall BRIDGE
+ *                              (6c) all fold here (PHASE 3.2): one
+ *                              MaxW-family letter X, chain order intact
  *    3    Step 7  Sharpness     inverted-V: peak_margin*100/avg_margin
  *    4    Step 8  Peak Ratio    the RAT setting: margin*10/width
  *    5    Step 9  Valley Depth  flanks must stay BELOW the depth
@@ -33,14 +37,24 @@ namespace drone_analyzer {
  *    8    Step 13 Neighbor      ┐ Steps 13-15 are post-filter trackers
  *    9    Step 15 RSSI-var      │ (multi-frame state the UI thread has
  *   10    Step 14 Mahalanobis   │ none of); Step 12 is in-frame but needs
- *   11    Step 12 Kurtosis      ┘ its own scratch pass — none of the four
- *                                are evaluated here (see
- *                                evaluate_candidate_gates).
+ *   11    Step 12 Kurtosis      ┘ its own scratch pass — neither group is
+ *   12    Score combine         similarity_pct >= threshold (Sens ON)
+ *                                evaluated by the mirror. Slot 2 arrives
+ *                                from BOTH producers (the mirror's raw
+ *                                6b/6c walk AND the detector's envelope-
+ *                                truth publication); slots 11/12 arrive
+ *                                only through the DETECTOR reject
+ *                                publication — PHASE 3.1/3.2, see
+ *                                shape_gate_logic.hpp (match +
+ *                                merge_detector_reject); slots 8-10 have
+ *                                no producer at all.
  *
  * Step 4 is the width MEASUREMENT shared by Steps 5-11, not a gate — it has
  * no slot of its own. Steps 13-15 run outside apply_shape_filters entirely.
+ * Slot 12 (the Sens score combine) likewise has no detector STEP number —
+ * it is the PARALLEL COMBINE at the end of apply_shape_filters.
  *
- * @note The underlying type MUST stay wide enough for all twelve bits. It
+ * @note The underlying type MUST stay wide enough for all thirteen bits. It
  *       was `uint8_t`: the four post-filter enumerators (1u<<8 .. 1u<<11)
  *       did not fit, and `mask |= static_cast<uint8_t>(...)` narrowed them
  *       to 0 — a silent no-op for every one of those steps. Both this enum
@@ -48,9 +62,15 @@ namespace drone_analyzer {
  * @note A verdict records the slots that REJECTED (gates_failed_mask), not
  *       the ones that passed: the chain is evaluated in full, so the failed
  *       set IS the complete per-step report and is what the on-screen
- *       stacked labels draw. Slots 8-11 are declared for the label table
- *       and the detector's own step numbering, but can never be set here —
- *       Steps 12-15 are not evaluated on the UI thread.
+ *       stacked labels draw. Slots 8-10 are declared for the label table
+ *       and the detector's own step numbering, but no producer can ever set
+ *       them (Steps 13-15 are not evaluated on the UI thread); slots 11/12
+ *       are never set by evaluate_candidate_gates either — only by the
+ *       one-directional detector publication folded into a verdict after
+ *       the mirror chain ran. Slot 2 (MaxW family) is the ONE slot with
+ *       two producers: the mirror sets it from its raw Step 6/6b/6c walk,
+ *       and the publication can add the detector's envelope-truth 6b/6c
+ *       rejection on top (PHASE 3.2) — the merge only ever reddens.
  */
 enum class ShapeGateBit : uint16_t {
     Step3_Margin       = 1u << 0,
@@ -65,7 +85,16 @@ enum class ShapeGateBit : uint16_t {
     Step15_RSSIVar     = 1u << 9,
     Step14_Mahalanobis = 1u << 10,
     Step12_Kurtosis    = 1u << 11,
+    Score_Combine      = 1u << 12,  ///< PHASE 3.1: Sens score reject (slot 12)
 };
+
+/// Scan bound for every "iterate the mask's slots" renderer loop (label
+/// group count, nth_failed_step): the mask's OWN width, deliberately not
+/// "the highest slot in use" — a future ShapeGateBit anywhere in the 16-bit
+/// range is then counted and drawn without touching this file, while slots
+/// no producer can set (8-10) cost nothing because only SET bits are ever
+/// acted on.
+constexpr uint8_t SHAPE_GATE_SLOT_COUNT = 16;
 
 /** @brief Per-candidate shape-chain gate verdict (16 bytes SRAM).
  *  Records EVERY shape step that rejected the detection candidate (the
@@ -82,14 +111,25 @@ struct GateVerdict {
     uint8_t  margin{};            ///< peak - noise_floor (units)
     uint8_t  width{};             ///< Measured emission width in bins (Step 4)
     uint16_t gates_failed_mask{}; ///< ShapeGateBit slots that REJECTED this
-                                  ///< candidate (0 = none). Only slots 0-7 are
-                                  ///< ever set — Steps 12-15 are not evaluated
-                                  ///< here, so they can never reject.
+                                  ///< candidate (0 = none). The mirror sets
+                                  ///< slots 0-7 (Steps 3-11, incl. the 6b/6c
+                                  ///< width sub-rules at slot 2 — PHASE
+                                  ///< 3.2); slots 11/12 (kurtosis, Sens
+                                  ///< score) are OR-ed in by the detector
+                                  ///< reject publication (PHASE 3.1,
+                                  ///< merge_detector_reject), and slot 2
+                                  ///< can arrive there too (the detector's
+                                  ///< envelope-truth 6b/6c outcome, PHASE
+                                  ///< 3.2); slots 8-10 have no producer at
+                                  ///< all.
     int8_t   reject_reason{-1};   ///< -1  = cleared Steps 3-11,
-                                  ///<  0..11 = ShapeGateBit slot of the step
+                                  ///<  0..12 = ShapeGateBit slot of the step
                                   ///<          that rejected FIRST (the
                                   ///<          detector's reject order — the
-                                  ///<          chain itself keeps running),
+                                  ///<          chain itself keeps running);
+                                  ///<          the detector publication takes
+                                  ///<          over only when the mirror has
+                                  ///<          -1 or 0x7F,
                                   ///< 0x7F = not evaluated (null data, or a
                                   ///<          bin outside every sideband)
     uint8_t  pad{};               ///< Aligns `freq` to 8 bytes (struct = 16 B)
@@ -159,29 +199,60 @@ struct GateOverlay {
                                   ///< capped auto-gate, the round-3 "detections
                                   ///< below the line" defect); 0 only when no
                                   ///< effective gate was ever read = gate off.
-    GateMode gate_mode{GateMode::Fixed};  ///< Which law produced margin_gate:
+    GateMode gate_mode{GateMode::Fixed};  ///< Which law produced line_gate
+                                  ///< (and margin_gate, the Step-3 mirror):
                                   ///< Adaptive (Sens ON, noise-adaptive) vs
                                   ///< Fixed (Mar IS the gate) — the renderer
                                   ///< keys the line with "mNNN"/"MNNN".
-    uint8_t  line_shelf[2]{};     ///< PER-BAND detector shelf (slice p25 +
-                                  ///< sweep_shelf_offset, MIN over the pass) the
-                                  ///< band's verdicts were judged against — the
-                                  ///< gate LINE's altitude anchor. The chart's
-                                  ///< OWN shelf (p15 of the EMA max-hold persist
-                                  ///< buffer) runs HOT above this by the
-                                  ///< max-hold bias, so anchoring there drew the
-                                  ///< line ABOVE the detector's real admission
-                                  ///< bar and below-line peaks were admitted.
+    uint8_t  line_bar[2]{};       ///< PER-BAND pass-MINIMUM ADMISSION BAR
+                                  ///< (min over the pass of slice p25 +
+                                  ///< sweep_shelf_offset + that frame's
+                                  ///< effective Step-3 gate) — the gate LINE's
+                                  ///< altitude, in units, straight off the
+                                  ///< bars' scale. Anchoring the SUM and not
+                                  ///< the shelf alone is what makes the line a
+                                  ///< lower bound of EVERY frame's bar: the old
+                                  ///< min(shelf) + gate-at-pass-end anchor rose
+                                  ///< above earlier frames whenever the noise
+                                  ///< (and the noise-adaptive gate) rose during
+                                  ///< the pass, and a peak its own frame
+                                  ///< admitted was painted UNDER the line.
                                   ///< Index = display band (0 = upper, 1 =
                                   ///< lower). Meaningless unless the matching
-                                  ///< line_shelf_valid bit is set.
-    uint8_t  line_shelf_valid{};  ///< Bit N set = line_shelf[N] was measured
-                                  ///< this pass (bit0 = band 0, bit1 = band 1).
-                                  ///< 0 = unknown → the renderer draws NO gate
-                                  ///< line: a line at a guessed altitude is the
-                                  ///< exact defect this field removes (same
-                                  ///< honesty rule as FIX S-1 for gates that
-                                  ///< never run).
+                                  ///< line_valid bit is set.
+    uint8_t  line_gate[2]{};      ///< PER-BAND gate that produced line_bar —
+                                  ///< what the renderer's numeric key ("mNNN"
+                                  ///< / "MNNN") must read back, so the number
+                                  ///< and the altitude can never disagree (the
+                                  ///< pass-end gate may be a DIFFERENT frame's).
+                                  ///< 0 with the bit set = never observed.
+    uint8_t  line_valid{};        ///< Bit N set = line_bar[N]/line_gate[N] were
+                                  ///< measured this pass (bit0 = band 0, bit1 =
+                                  ///< band 1). 0 = unknown → the renderer draws
+                                  ///< NO gate line: a line at a guessed
+                                  ///< altitude is the exact defect this field
+                                  ///< removes (same honesty rule as FIX S-1
+                                  ///< for gates that never run).
+    uint8_t  line_bar_raw[2]{};   ///< PER-BAND RAW-MAR REFERENCE bar (round-5,
+                                  ///< audit B3): min over the pass of
+                                  ///< (slice p25 + sweep_shelf_offset + the RAW
+                                  ///< config spectrum_margin). Same anchor
+                                  ///< machinery as line_bar, with the user's
+                                  ///< Mar knob standing in for the per-frame
+                                  ///< gate, so in Sens mode (Mar is only a CAP)
+                                  ///< this sits at or ABOVE line_bar and the
+                                  ///< gap is the headroom Mar leaves over the
+                                  ///< real admission bar. Drawn cyan, and only
+                                  ///< when it lands on a different ROW — see
+                                  ///< gate_raw_line_visible().
+    uint8_t  line_gate_raw[2]{};  ///< PER-BAND raw Mar that produced
+                                  ///< line_bar_raw — the VALUE the "RNNN" key
+                                  ///< reads back (== g_workspace_cfg.
+                                  ///< spectrum_margin at observe time).
+    uint8_t  line_valid_raw{};    ///< Same bit contract as line_valid, for the
+                                  ///< raw-Mar pair. Independent of line_valid:
+                                  ///< an unknown admission bar must not hide
+                                  ///< the one reference we do know.
     uint8_t  maxw_limit{};        ///< Step-6 MaxW width cap in bins (0 = disabled)
     uint8_t  valley_limit{};      ///< Step-9 flank-max margin must be < this (0 = off)
     uint8_t  flatness_limit{};    ///< Step-10 flatness % must be <= this (0 = off)
@@ -262,6 +333,7 @@ struct GlyphLog {
         case ShapeGateBit::Step15_RSSIVar:     return "r";
         case ShapeGateBit::Step14_Mahalanobis: return "G";
         case ShapeGateBit::Step12_Kurtosis:    return "K";
+        case ShapeGateBit::Score_Combine:      return "C";  ///< PHASE 3.1
     }
     return "?";
 }
@@ -309,7 +381,13 @@ struct GlyphLog {
  *        in Settings widens the window to 2r+1 taps — the same class of
  *        divergence as (1)-(4) below, accepted deliberately (mirroring the
  *        smoothing would need a second 256 B scratch buffer, which is exactly
- *        what the RAM audit removed). FOLLOW-UP if the widened knob ever shows
+ *        what the RAM audit removed). PHASE 3.2: the shared 6b extent walk
+ *        and 6c wall bridge read this same raw slice, so a divergence-(5)
+ *        flip there is the residual of KNOWN DIVERGENCE (3) — for peaks the
+ *        detector actually evaluated its ENVELOPE outcome publishes through
+ *        the reject list and reddens the overlay one-directionally, leaving
+ *        this mirror's raw walk as the prediction for the rest.
+ *        FOLLOW-UP if the widened knob ever shows
  *        in the field: a transient (2r+1)-bin local window on the stack
  *        inside evaluate_candidate_gates (~200 B, zero persistent SRAM) would
  *        re-sync the mirror without resurrecting the removed buffers.
@@ -357,35 +435,52 @@ struct GlyphLog {
  *                  bars are, so they share one vertical scale. This is the
  *                  CHART's shelf (p15 of the persist buffer): it derives the
  *                  bars' display floor, NOT the gate line's anchor (see
- *                  line_shelf).
- * @param margin_gate Step-3 entry gate in units above the shelf (0 = off).
- *                  UNCAPPED detector value (DroneScanner::
- *                  shape_gate_display_try()) — never the UI-drain prefilter,
- *                  whose SHAPE_ADAPT_PREFILTER_CAP would pin this line at
- *                  <= 10 units for every Mar in the default Sens mode.
- *                  Drawn dashed (2-on/2-off) on the bars' own scale and keyed
- *                  with "mNNN"/"MNNN" at its left end (case = adaptive vs.
- *                  fixed gate, see GateMode), so the line is never an
- *                  unexplained pink dash and the VALUE is readable even when
- *                  the chart's integer rows cannot resolve a ±5 Mar step
- *                  (15.06 units/row at the 17-px dual height, 5.57 at the
+ *                  line_bar).
+ * @param gate_mode Which law produced the drawn gate (key case only: "m"
+ *                  adaptive vs. "M" fixed, see GateMode).
+ * @param line_bar  This band's pass-MINIMUM ADMISSION BAR (GateOverlay::
+ *                  line_bar[band]) — min over the pass of (slice p25 +
+ *                  sweep_shelf_offset + that frame's effective Step-3 gate),
+ *                  i.e. the LOWEST bar a peak had to clear to be admitted in
+ *                  this band. Drawn dashed (2-on/2-off) on the bars' own
+ *                  scale, so a green marker can never stand under it: every
+ *                  accepted peak is >= its own frame's bar >= line_bar.
+ *                  The former anchor — min(shelf) + the gate read at PASS END
+ *                  — rose above earlier frames' bars as soon as the noise rose
+ *                  mid-pass, which is exactly how below-line detections were
+ *                  displayed (round-4 fix).
+ * @param line_gate The gate that produced line_bar (GateOverlay::
+ *                  line_gate[band]) — the VALUE the numeric key "mNNN"/"MNNN"
+ *                  reads back, so the number always belongs to the altitude
+ *                  that is drawn. Keyed at the line's left end so the line is
+ *                  never an unexplained pink dash and the value is readable
+ *                  even when the chart's integer rows cannot resolve a ±5 Mar
+ *                  step (15.06 units/row at the 17-px dual height, 5.57 at the
  *                  46-px single height — one encoder click is 0.33/0.90 px).
- *                  Altitude = line_shelf + margin_gate on the bars' scale —
- *                  rounded to nearest and pinned to >= 2 rows so a sub-pixel
- *                  gate can never land ON the grey floor row.
- * @param margin_gate_mode Which law produced margin_gate (key case only).
- * @param line_shelf This band's DETECTOR shelf (slice p25 + sweep_shelf_offset,
- *                  MIN over the pass — GateOverlay::line_shelf[band]) — the
- *                  EXACT reference the detector's Step 3 and this band's own
- *                  verdicts judged against, so the line and the markers share
- *                  ONE anchor (round-3 fix: the former chart-shelf anchor
- *                  (p15 of the EMA max-hold persist) sat above the admission
- *                  bar by the max-hold bias and below-line peaks entered the
- *                  list). Ignored when line_shelf_valid is false.
- * @param line_shelf_valid false = this band's shelf was never measured → the
- *                  gate line and its key are NOT drawn (markers still are):
+ *                  0 = never observed → no line and no key.
+ * @param line_valid false = this band's admission bar was never measured →
+ *                  the gate line and its key are NOT drawn (markers still are):
  *                  an unknown anchor must not be guessed — that guess was the
  *                  defect this parameter removes.
+ * @param raw_line_bar This band's RAW-MAR reference bar (GateOverlay::
+ *                  line_bar_raw[band], round-5 audit B3) — min over the pass
+ *                  of (slice p25 + sweep_shelf_offset + the RAW config
+ *                  spectrum_margin). Drawn CYAN (COLOR_GATE_RAW), dashed
+ *                  1-on/3-off so it stays tellable from the magenta 2-on/2-off
+ *                  line, and ONLY when gate_raw_line_visible() says it lands
+ *                  on a different row — at the shipped defaults (Mar 10 vs a
+ *                  gate in [8, 10]) the two coincide, and two coincident
+ *                  lines are worse than one honest one.
+ * @param raw_line_gate The raw Mar that produced raw_line_bar — the VALUE the
+ *                  "RNNN" key reads back. 'R' never collides with the mode
+ *                  letters 'm'/'M' of the real key.
+ * @param raw_line_valid false = this band's raw-Mar bar was never measured →
+ *                  no cyan line and no "R" key. Independent of line_valid.
+ * @note Altitude and marker heights share ONE mapping (gate_line_math.hpp:
+ *                  gate_line_rows/gate_marker_rows): rounded to nearest,
+ *                  pinned to >= 2 rows so a sub-pixel gate can never land ON
+ *                  the grey floor row, and identical for both so the row
+ *                  comparison the invariant rests on is exact.
  * @param glyph_log  Optional OUT: the chart columns each verdict's label
  *                  group occupies (see GlyphLog for the anti-ghost
  *                  contract). Cleared on entry; nullptr = caller does not
@@ -400,7 +495,7 @@ struct GlyphLog {
  *       markers share the bars' column mapping and vertical scale exactly.
  *       Every invocation repaints the whole marker set, so a column redrawn by
  *       the incremental path gets its marker restored in the same call.
- * @note `count` may be 0 (limits-only call): the two reference lines are
+ * @note `count` may be 0 (limits-only call): all the reference lines are
  *       still drawn, only the marker loop is skipped.
  * @param composite      The band's OWN bar series (the exact buffer the band
  *                       renderer drew its columns from), or nullptr to anchor
@@ -453,10 +548,13 @@ void render_gate_activity(
     FreqHz f_min,
     FreqHz f_max,
     uint8_t noise_floor,
-    uint8_t margin_gate,
-    GateMode margin_gate_mode,
-    uint8_t line_shelf,
-    bool line_shelf_valid,
+    GateMode gate_mode,
+    uint8_t line_bar,
+    uint8_t line_gate,
+    bool line_valid,
+    uint8_t raw_line_bar,
+    uint8_t raw_line_gate,
+    bool raw_line_valid,
     const uint8_t* composite,
     size_t composite_size,
     uint8_t smooth_radius,

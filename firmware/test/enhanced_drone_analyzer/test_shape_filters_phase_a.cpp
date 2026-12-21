@@ -22,11 +22,12 @@
 /*
  * PHASE-A SHAPE-GATE HOST TESTS
  * =============================
- * Host-clean on purpose: this file includes ONLY constants.hpp and
- * shape_gate_logic.hpp — never scanner.hpp/scanner.cpp (they pull ch.h and
- * need the ARM toolchain). Every helper under test is the SINGLE-AUTHOR body
- * scanner.cpp itself calls, so a formula regression here is a formula
- * regression on target; there is no hand-written mirror left to drift.
+ * Host-clean on purpose: this file includes ONLY constants.hpp,
+ * shape_gate_logic.hpp and gate_line_math.hpp - never scanner.hpp/scanner.cpp
+ * (they pull ch.h and need the ARM toolchain). Every helper under test is the
+ * SINGLE-AUTHOR body scanner.cpp / gate_activity.cpp itself calls, so a
+ * formula regression here is a formula regression on target; there is no
+ * hand-written mirror left to drift.
  *
  * Restored together with firmware/test/enhanced_drone_analyzer/ — the
  * directory was referenced by EDA README.txt §21 and by
@@ -43,6 +44,7 @@
 
 #include "constants.hpp"
 #include "shape_gate_logic.hpp"
+#include "gate_line_math.hpp"
 
 using namespace drone_analyzer;
 
@@ -364,6 +366,573 @@ TEST_CASE("Adapt: weight ramps linearly over SHAPE_ADAPT_SLACK_UNITS and saturat
     CHECK(shape_adapt_weight(uint8_t{10u + SHAPE_ADAPT_SLACK_UNITS}, 10u) == 100);
     CHECK(shape_adapt_weight(255u, 10u) == 100);  // saturated, no wrap-around
     CHECK(shape_adapt_weight(11u, 10u) == 5);     // 1 unit of 20 => 5%
+}
+
+// ---------------------------------------------------------------------------
+// GATE LINE (round-4) - gate_line_math.hpp: the pass-minimum admission-bar
+// ANCHOR and the ONE row mapping the drawn line and the drawn markers share.
+// These are the two properties behind "a green marker can never stand under
+// the gate line"; both are header-only scalars, so they are host-testable.
+// ---------------------------------------------------------------------------
+
+// -- anchor -----------------------------------------------------------------
+
+TEST_CASE("Gate line: anchor stays invalid until a KNOWN gate is observed") {
+    GateLineAnchor a{};
+    CHECK_FALSE(a.valid);
+    // gate == 0 means "the read was contended / never measured": shelf + 0 is
+    // a bar no frame was ever judged against, so it must not become an anchor.
+    gate_line_anchor_observe(a, 40u, 0u);
+    CHECK_FALSE(a.valid);
+    gate_line_anchor_observe(a, 40u, 10u);
+    CHECK(a.valid);
+    CHECK(a.bar == 50);
+    CHECK(a.gate == 10);
+    // A later unknown observation must not corrupt a known anchor either.
+    gate_line_anchor_observe(a, 10u, 0u);
+    CHECK(a.bar == 50);
+    CHECK(a.gate == 10);
+}
+
+TEST_CASE("Gate line: anchor keeps the pass-minimum SUM and the gate that made it") {
+    GateLineAnchor a{};
+    gate_line_anchor_observe(a, 60u, 20u);  // bar 80
+    gate_line_anchor_observe(a, 30u, 12u);  // bar 42 - new minimum
+    gate_line_anchor_observe(a, 90u, 8u);   // bar 98 - ignored
+    CHECK(a.bar == 42);
+    CHECK(a.gate == 12);
+
+    // Order independence: the minimum of a set does not depend on arrival
+    // order, and the recorded gate always BELONGS to the recorded bar.
+    GateLineAnchor b{};
+    gate_line_anchor_observe(b, 90u, 8u);
+    gate_line_anchor_observe(b, 30u, 12u);
+    gate_line_anchor_observe(b, 60u, 20u);
+    CHECK(b.bar == 42);
+    CHECK(b.gate == 12);
+}
+
+TEST_CASE("Gate line: a TIE keeps the first observation (bar and gate stay a pair)") {
+    GateLineAnchor a{};
+    gate_line_anchor_observe(a, 40u, 10u);  // bar 50
+    gate_line_anchor_observe(a, 45u, 5u);   // bar 50 again
+    CHECK(a.bar == 50);
+    CHECK(a.gate == 10);
+}
+
+TEST_CASE("Gate line: anchor bar clamps to the largest representable peak power") {
+    GateLineAnchor a{};
+    gate_line_anchor_observe(a, 250u, 100u);  // 350 > 255
+    CHECK(a.bar == 255);
+    CHECK(a.gate == 100);
+}
+
+TEST_CASE("Gate line: anchoring the SUM never exceeds the old two-frame anchor") {
+    // The round-3 defect in miniature: noise (and the noise-adaptive gate)
+    // rises during the pass, so min(shelf) + the PASS-END gate is computed
+    // from two different frames and lands ABOVE the first frame's real bar.
+    GateLineAnchor a{};
+    gate_line_anchor_observe(a, 40u, 8u);                        // frame 0: bar 48
+    gate_line_anchor_observe(a, 70u, 60u);                       // frame 1: bar 130
+    const uint8_t old_anchor = static_cast<uint8_t>(40u + 60u);  // 100
+    CHECK(a.bar == 48);
+    CHECK(a.bar < old_anchor);  // the line can only move DOWN, never above a bar
+    // min(shelf + gate) <= min(shelf) + max(gate) by construction, so a peak
+    // admitted at ANY frame of the pass sits at or above the anchored bar.
+    CHECK(a.bar <= static_cast<uint8_t>(40u + 60u));
+}
+
+// -- row mapping ------------------------------------------------------------
+
+TEST_CASE("Gate line: line and marker rows are THE SAME mapping") {
+    // If these two ever diverge, "power >= bar" stops implying "row >= row"
+    // and a marker can be painted under the line that represents it.
+    const uint16_t heights[] = {1u, 2u, 5u, 17u, 46u, 64u, 240u};
+    size_t divergences = 0;
+    for (const uint16_t h : heights) {
+        for (uint16_t f = 0; f <= 255u; ++f) {
+            const uint8_t floor = static_cast<uint8_t>(f);
+            for (uint16_t x = 0; x <= 255u; ++x) {
+                const uint8_t level = static_cast<uint8_t>(x);
+                if (gate_line_rows(level, floor, h) !=
+                    gate_marker_rows(level, floor, h)) {
+                    ++divergences;
+                }
+            }
+        }
+    }
+    CHECK(divergences == 0);
+}
+
+TEST_CASE("Gate line: the row mapping is monotone in the level") {
+    const uint16_t heights[] = {1u, 2u, 5u, 17u, 46u, 64u, 240u};
+    size_t regressions = 0;
+    for (const uint16_t h : heights) {
+        for (uint16_t f = 0; f <= 255u; ++f) {
+            const uint8_t floor = static_cast<uint8_t>(f);
+            uint32_t prev = 0;
+            for (uint16_t x = 0; x <= 255u; ++x) {
+                const uint32_t rows =
+                    gate_marker_rows(static_cast<uint8_t>(x), floor, h);
+                if (rows < prev) ++regressions;
+                prev = rows;
+            }
+        }
+    }
+    CHECK(regressions == 0);
+}
+
+TEST_CASE("Gate line: rows are pinned to >= 2 and never exceed the chart") {
+    const uint16_t heights[] = {1u, 2u, 5u, 17u, 46u, 64u, 240u};
+    for (const uint16_t h : heights) {
+        // The pin is max(2, .) then clamp to the chart height, so a 1-px
+        // chart can only ever yield 1 row - and both mappings yield the SAME
+        // 1 row, which is what the invariant needs.
+        const uint32_t pinned = (h < 2u) ? h : 2u;
+        for (uint16_t x = 0; x <= 255u; ++x) {
+            const uint32_t rows = gate_line_rows(static_cast<uint8_t>(x), 0u, h);
+            CHECK(rows >= pinned);
+            CHECK(rows <= h);
+        }
+        // A level AT (or below) the display floor still reads as a row, and
+        // the clamp to the chart height keeps both mappings identical there.
+        CHECK(gate_line_rows(0u, 255u, h) == pinned);
+        CHECK(gate_marker_rows(0u, 255u, h) == pinned);
+    }
+}
+
+TEST_CASE("Gate line: the two round-3 divergence cases now agree") {
+    // (1) TRUNCATION vs ROUNDING: (10 * 17) >> 8 == 0 truncated while the
+    //     line rounded and pinned to 2 - the marker stood one row under the
+    //     line that represented exactly its own level.
+    CHECK(gate_marker_rows(10u, 0u, 17u) == 2u);
+    CHECK(gate_line_rows(10u, 0u, 17u) == 2u);
+    // (2) rounding alone still separated them: 26 * 17 = 442 -> 1 truncated
+    //     (marker) vs (442 + 128) >> 8 == 2 (line).
+    CHECK(gate_marker_rows(26u, 0u, 17u) == 2u);
+    CHECK(gate_line_rows(26u, 0u, 17u) == 2u);
+}
+
+TEST_CASE("Gate line: invariant - a marker at or above the bar never lands under the line") {
+    // The property the whole change exists for, checked exhaustively over the
+    // level x floor x chart-height space the renderer can actually produce.
+    const uint16_t heights[] = {1u, 2u, 5u, 17u, 46u, 64u, 240u};
+    size_t violations = 0;
+    for (const uint16_t h : heights) {
+        for (uint16_t f = 0; f <= 255u; ++f) {
+            const uint8_t floor = static_cast<uint8_t>(f);
+            for (uint16_t b = 0; b <= 255u; ++b) {
+                const uint8_t bar = static_cast<uint8_t>(b);
+                const uint32_t line = gate_line_rows(bar, floor, h);
+                // Only the levels a passing verdict can carry need checking:
+                // power >= bar, i.e. everything from the bar up to 255.
+                for (uint16_t p = b; p <= 255u; ++p) {
+                    if (gate_marker_rows(static_cast<uint8_t>(p), floor, h) < line) {
+                        ++violations;
+                    }
+                }
+            }
+        }
+    }
+    CHECK(violations == 0);
+}
+
+// -- raw-Mar reference line (round-5, audit B3) ------------------------------
+
+TEST_CASE("Raw Mar: suppressed when it lands on the SAME row as the real line") {
+    // Defaults in miniature: Mar 10 vs a gate of 8 both map to row 2 of a
+    // 46-px chart (10*46+128)>>8 == 2, (8*46+128)>>8 == 1 -> pinned to 2).
+    // Two coincident dashes plus two coincident keys are worse information
+    // than one honest line, so the cyan reference stays hidden.
+    CHECK(gate_line_rows(10u, 0u, 46u) == gate_line_rows(8u, 0u, 46u));
+    CHECK_FALSE(gate_raw_line_visible(true, 10u, true, 8u, 0u, 46u));
+
+    // Raising Mar moves it onto its own row: now the gap IS the information
+    // (how much headroom the knob leaves over the real admission bar).
+    CHECK(gate_raw_line_visible(true, 60u, true, 8u, 0u, 46u));
+}
+
+TEST_CASE("Raw Mar: validity rules are the magenta line's own") {
+    // No measured raw anchor -> never drawn (never guess a reference).
+    CHECK_FALSE(gate_raw_line_visible(false, 60u, true, 8u, 0u, 46u));
+    // An UNKNOWN admission bar must not hide the one reference we do know:
+    // line_valid == false short-circuits BEFORE any row comparison, even if
+    // the two would have mapped to the same row.
+    CHECK(gate_raw_line_visible(true, 10u, false, 0u, 0u, 46u));
+    // ...and it is still drawn when it does map to a different row.
+    CHECK(gate_raw_line_visible(true, 60u, false, 8u, 0u, 46u));
+}
+
+TEST_CASE("Raw Mar: in Sens mode the reference sits at or ABOVE the real line") {
+    // gate = clamp(3σ, 8, Mar) <= Mar, so min(shelf) + Mar >= min(shelf) +
+    // gate by construction (the anchor clamps both sums to 255, which is
+    // monotone and cannot invert the order). The pair therefore never
+    // crosses, and it is drawn exactly when the two bars resolve to different
+    // rows — never a coincident pair, never a hidden distinct one.
+    const uint16_t heights[] = {1u, 2u, 5u, 17u, 46u, 64u, 240u};
+    const uint8_t shelves[] = {0u, 40u, 120u, 200u, 250u};
+    size_t crossings = 0;
+    for (const uint16_t h : heights) {
+        for (const uint8_t shelf : shelves) {
+            for (uint16_t m = 5; m <= 200u; m += 5) {  // settings: 5..200
+                const uint8_t mar = static_cast<uint8_t>(m);
+                for (uint16_t g = 8; g <= m; ++g) {  // gate <= Mar in Sens
+                    const uint8_t gate = static_cast<uint8_t>(g);
+                    const uint32_t sum_line =
+                        static_cast<uint32_t>(shelf) + gate;
+                    const uint32_t sum_raw =
+                        static_cast<uint32_t>(shelf) + mar;
+                    const uint8_t line_bar = static_cast<uint8_t>(
+                        (sum_line > 255u) ? 255u : sum_line);
+                    const uint8_t raw_bar = static_cast<uint8_t>(
+                        (sum_raw > 255u) ? 255u : sum_raw);
+                    if (raw_bar < line_bar) ++crossings;
+                    const bool visible =
+                        gate_raw_line_visible(true, raw_bar, true, line_bar,
+                                              0u, h);
+                    if (visible !=
+                        (gate_line_rows(raw_bar, 0u, h) !=
+                         gate_line_rows(line_bar, 0u, h))) {
+                        ++crossings;
+                    }
+                }
+            }
+        }
+    }
+    CHECK(crossings == 0);
+}
+
+// ---------------------------------------------------------------------------
+// PHASE 3.1 — detector reject publication: match tolerance, frame cap, and
+// the ONE-DIRECTIONAL merge the overlay's false-green fix stands on
+// (shape_gate_logic.hpp — produced by process_spectrum_sweep, folded by
+// evaluate_gate_verdicts; the slot<->ShapeGateBit tie is static_asserted in
+// drone_scanner_ui.cpp, the cap/separation ties in scanner.hpp).
+// ---------------------------------------------------------------------------
+TEST_CASE("P3.1: match_shape_reject is empty-safe and distance-bounded") {
+    ShapeRejectList empty{};
+    CHECK(empty.count == 0);
+    CHECK(match_shape_reject(empty, 100u) == nullptr);
+
+    ShapeRejectList list{};
+    CHECK(list.add(100u, SHAPE_SLOT_SCORE));
+    CHECK(list.add(140u, SHAPE_SLOT_KURTOSIS));
+    CHECK(list.count == 2);
+
+    // Exact bin and every distance up to the tolerance match...
+    CHECK(match_shape_reject(list, 100u) != nullptr);
+    CHECK(match_shape_reject(list, 100u)->slot == SHAPE_SLOT_SCORE);
+    CHECK(match_shape_reject(list, 96u) != nullptr);   // |d| == 4 == TOL
+    CHECK(match_shape_reject(list, 104u) != nullptr);  // |d| == 4 == TOL
+    // ...one bin beyond never does — the other side of the rule lives in
+    // scanner.hpp (static_assert 2*TOL < CFAR_MIN_PEAK_SEPARATION).
+    CHECK(match_shape_reject(list, 95u) == nullptr);   // |d| == 5
+    CHECK(match_shape_reject(list, 105u) == nullptr);  // |d| == 5
+    // A record the mirror never approaches stays invisible too.
+    CHECK(match_shape_reject(list, 60u) == nullptr);
+}
+
+TEST_CASE("P3.1: match_shape_reject prefers the nearest record") {
+    // Two records closer than production ever allows (CFAR keeps them >= 10
+    // apart) — this pins the FUNCTION's nearest-wins, tie-to-first rule.
+    ShapeRejectList list{};
+    CHECK(list.add(50u, SHAPE_SLOT_KURTOSIS));
+    CHECK(list.add(54u, SHAPE_SLOT_SCORE));
+    // 53 sits 3 from the first and 1 from the second → nearest wins.
+    const ShapeRejectRecord* r = match_shape_reject(list, 53u);
+    CHECK(r != nullptr);
+    CHECK(r->bin == 54u);
+    CHECK(r->slot == SHAPE_SLOT_SCORE);
+    // 52 is equidistant (2/2) → the FIRST record wins (the loop takes
+    // `d < best_d`, never `<=`).
+    r = match_shape_reject(list, 52u);
+    CHECK(r != nullptr);
+    CHECK(r->bin == 50u);
+}
+
+TEST_CASE("P3.1: ShapeRejectList::add saturates at the frame cap") {
+    ShapeRejectList list{};
+    for (uint8_t i = 0; i < SHAPE_REJECT_LIST_CAP; ++i) {
+        CHECK(list.add(i, SHAPE_SLOT_SCORE));
+    }
+    CHECK(list.count == SHAPE_REJECT_LIST_CAP);
+    // One record per CFAR peak is the design (scanner.hpp static_asserts
+    // the tie); an overfill from a future producer DROPS, never wraps.
+    CHECK_FALSE(list.add(200u, SHAPE_SLOT_SCORE));
+    CHECK(list.count == SHAPE_REJECT_LIST_CAP);
+    CHECK(list.records[SHAPE_REJECT_LIST_CAP - 1].bin ==
+          SHAPE_REJECT_LIST_CAP - 1);
+    CHECK(list.records[SHAPE_REJECT_LIST_CAP - 1].slot == SHAPE_SLOT_SCORE);
+}
+
+TEST_CASE("P3.1: merge reddens a mirror PASS and nothing else (one-way)") {
+    // Mirror passed (no bits, reason -1) + detector rejected on the score
+    // → red marker carrying the detector's slot: THE false-green fix.
+    uint16_t mask = 0;
+    int8_t reason = -1;
+    merge_detector_reject(mask, reason, SHAPE_SLOT_SCORE);
+    CHECK(mask == static_cast<uint16_t>(1u << SHAPE_SLOT_SCORE));
+    CHECK(reason == SHAPE_SLOT_SCORE);
+
+    // Mirror already failed EARLIER (Step 9 = slot 5): its first-fail keeps
+    // precedence — the chain runs hard steps BEFORE the score combine — but
+    // the score bit is still OR-ed in, so the label group draws both
+    // letters (C next to V).
+    mask = static_cast<uint16_t>(1u << 5);
+    reason = 5;
+    merge_detector_reject(mask, reason, SHAPE_SLOT_SCORE);
+    CHECK(mask == static_cast<uint16_t>((1u << 5) | (1u << SHAPE_SLOT_SCORE)));
+    CHECK(reason == 5);
+
+    // "Not evaluated" (0x7F) yields to the detector's own outcome: grey
+    // meant "no voice", and the detector has one.
+    mask = 0;
+    reason = 0x7F;
+    merge_detector_reject(mask, reason, SHAPE_SLOT_KURTOSIS);
+    CHECK(mask == static_cast<uint16_t>(1u << SHAPE_SLOT_KURTOSIS));
+    CHECK(reason == SHAPE_SLOT_KURTOSIS);
+}
+
+TEST_CASE("P3.1: merge drops an out-of-range slot and is idempotent") {
+    // A future ShapeGateBit slot that forgot to raise SHAPE_SLOT_MAX must
+    // not shift a wrong bit into the mask.
+    uint16_t mask = static_cast<uint16_t>(1u << 3);
+    int8_t reason = -1;
+    merge_detector_reject(mask, reason, SHAPE_SLOT_MAX + 1);
+    CHECK(mask == static_cast<uint16_t>(1u << 3));
+    CHECK(reason == -1);
+
+    // Folding the same publication twice (same-column overwrite path in
+    // evaluate_gate_verdicts can re-merge) changes nothing the second time.
+    uint16_t m2 = 0;
+    int8_t r2 = -1;
+    merge_detector_reject(m2, r2, SHAPE_SLOT_SCORE);
+    merge_detector_reject(m2, r2, SHAPE_SLOT_SCORE);
+    CHECK(m2 == static_cast<uint16_t>(1u << SHAPE_SLOT_SCORE));
+    CHECK(r2 == SHAPE_SLOT_SCORE);
+}
+
+// ---------------------------------------------------------------------------
+// PHASE 3.2 — the Step 6b (emission extent) and Step 6c (wall-bridge) bodies
+// moved verbatim into shape_gate_logic.hpp, so the detector (scanner.cpp,
+// envelope data) and the gate mirror (gate_activity.cpp, raw data) judge the
+// SAME rules from ONE implementation. These cases pin the RULES
+// (data-independent); the residual envelope-vs-raw data difference stays
+// documented as divergences (4)/(5) in gate_activity.*.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("P3.2: shape_emission_extent bridges sub-fragment dips (D2)") {
+    // noise 50, gate 6, margin 40:
+    //   cont  = 50 + max(40/4, 6/3) = 60  (quarter power, audit D2 anchor)
+    //   start = 50 + max(40/2, 6)   = 70  (half power, hysteresis trim)
+    //   the Step-4 fragment bar would be 50 + 40/3 = 63.
+    uint8_t buf[FFT_BIN_COUNT];
+    for (size_t i = 0; i < FFT_BIN_COUNT; ++i) buf[i] = 50;
+    buf[100] = 90;  // peak, margin 40
+    buf[99] = 72;
+    buf[98] = 62;  // dip BELOW the fragment bar (63) but >= cont (60)
+    buf[97] = 75;  // second crest beyond the dip
+    buf[96] = 62;
+    buf[95] = 61;
+    // buf[94] stays 50 (< cont) — the walk stops here.
+    for (size_t i = 101; i <= 110; ++i) buf[i] = 80;
+    buf[111] = 50;
+
+    const SignalExtent ext = shape_emission_extent(
+        [&buf](size_t i) { return buf[i]; },
+        100, FFT_BIN_COUNT, /*gate=*/6, /*noise_floor=*/50,
+        /*peak_margin=*/40, FFT_EDGE_SKIP, /*has_dc_gap=*/false);
+    // The OLD half-power anchor would stop the left walk at 98 (62 < 70)
+    // and trim to 99: quarter power crosses the sub-bar dip (98 stays
+    // INSIDE the extent) and the trim anchors on the second crest (97) —
+    // the extent EXCEEDS what the fragment walk (bar 63, stops at 99) can
+    // see, which is the whole point of audit fix D2. Right side: walk to
+    // 111, trim back to the first >= start bin (110).
+    CHECK(ext.left == 97);
+    CHECK(ext.right == 110);
+    CHECK(ext.width() == 14);
+}
+
+TEST_CASE("P3.2: shape_emission_extent keeps the gate/3 floor (weak peaks)") {
+    // noise 50, gate 6, margin 7 (≈ gate, the weak-peak regime):
+    //   cont = 50 + max(7/4, 6/3) = 52 — the gate/3 floor, NOT the bare
+    //   quarter power (50 + 1 = 51): a noise fluctuation one unit above
+    //   the shelf must not carry the walk across to a far shoulder.
+    //   start = 50 + max(7/2, 6) = 56.
+    uint8_t buf[FFT_BIN_COUNT];
+    for (size_t i = 0; i < FFT_BIN_COUNT; ++i) buf[i] = 50;
+    buf[100] = 57;  // peak, margin 7
+    buf[99] = 51;   // noise band: >= noise+1, < noise+gate/3
+    buf[98] = 56;   // shoulder at exactly start level
+    // buf[97] stays 50 — walk stop.
+    buf[101] = 57;
+    buf[102] = 50;
+
+    SignalExtent ext = shape_emission_extent(
+        [&buf](size_t i) { return buf[i]; },
+        100, FFT_BIN_COUNT, /*gate=*/6, /*noise_floor=*/50,
+        /*peak_margin=*/7, FFT_EDGE_SKIP, /*has_dc_gap=*/false);
+    // Bin 99 (51) sits below cont (52): the walk never leaves the peak and
+    // the 56 shoulder stays unreachable — bare quarter power (cont 51)
+    // would have bridged it.
+    CHECK(ext.left == 100);
+    CHECK(ext.right == 101);
+
+    // One unit up (52 == exactly cont) the walk crosses and the trim
+    // anchors on the shoulder (56 >= start 56).
+    buf[99] = 52;
+    ext = shape_emission_extent(
+        [&buf](size_t i) { return buf[i]; },
+        100, FFT_BIN_COUNT, /*gate=*/6, /*noise_floor=*/50,
+        /*peak_margin=*/7, FFT_EDGE_SKIP, /*has_dc_gap=*/false);
+    CHECK(ext.left == 98);
+}
+
+TEST_CASE("P3.2: shape_emission_extent trims outer half-power shoulders") {
+    // noise 50, gate 6, margin 40 → cont 60, start 70.
+    uint8_t buf[FFT_BIN_COUNT];
+    for (size_t i = 0; i < FFT_BIN_COUNT; ++i) buf[i] = 50;
+    buf[100] = 90;  // peak
+    buf[99] = 72;   // >= start — the trim anchor
+    buf[98] = 65;   // shoulders: walked (>= cont) but never reached
+    buf[97] = 65;   // start — noise shelf, trimmed away
+    buf[101] = 75;
+    buf[102] = 65;
+
+    const SignalExtent ext = shape_emission_extent(
+        [&buf](size_t i) { return buf[i]; },
+        100, FFT_BIN_COUNT, /*gate=*/6, /*noise_floor=*/50,
+        /*peak_margin=*/40, FFT_EDGE_SKIP, /*has_dc_gap=*/false);
+    // Walk reaches 96 (left) / 103 (right) at cont; the trim cuts back to
+    // the first bin >= start on each side: 99 and 101. The 65s at 97/98
+    // and 102 are outside — MaxW maps to real bandwidth, not to shelf.
+    CHECK(ext.left == 99);
+    CHECK(ext.right == 101);
+    CHECK(ext.width() == 3);
+}
+
+TEST_CASE("P3.2: shape_emission_extent degenerate bounds yield width 1") {
+    uint8_t buf[16] = {};  // never read: the guard returns first
+    auto fn = [&buf](size_t i) { return buf[i]; };
+    // data_size <= edge_skip: the right walk would underflow upper_limit
+    // to SIZE_MAX without the guard.
+    CHECK(shape_emission_extent(fn, 5, 10, 6, 50, 40, 10, false).width() == 1);
+    // peak outside the buffer: no read past the end.
+    CHECK(shape_emission_extent(fn, 300, 256, 6, 50, 40, 10, false).width() == 1);
+}
+
+TEST_CASE("P3.2: shape_wall_bridge requires BOTH walls (no-DC buffer)") {
+    // noise 50, gate 6, margin 40 → clip = 50 + max(40/2, 6/3) = 70.
+    uint8_t buf[FFT_BIN_COUNT];
+    for (size_t i = 0; i < FFT_BIN_COUNT; ++i) buf[i] = 75;
+    const SignalExtent full{FFT_EDGE_SKIP_NARROW,
+                            FFT_BIN_COUNT - FFT_EDGE_SKIP_NARROW - 1};  // 6..249
+    auto bridge = [&buf, &full](size_t peak) {
+        return shape_wall_bridge(
+            [&buf](size_t i) { return buf[i]; },
+            full, peak, FFT_BIN_COUNT, /*gate=*/6, /*noise_floor=*/50,
+            /*peak_margin=*/40, FFT_EDGE_SKIP_NARROW, /*has_dc_gap=*/false);
+    };
+    // Wall-to-wall at half power → the whole-window emission (WiFi class).
+    CHECK(bridge(100));
+    // One wall bin below clip → not wall-to-wall (clip_level floor).
+    buf[FFT_BIN_COUNT - FFT_EDGE_SKIP_NARROW - 1] = 69;
+    CHECK_FALSE(bridge(100));
+    buf[FFT_BIN_COUNT - FFT_EDGE_SKIP_NARROW - 1] = 75;
+    buf[FFT_EDGE_SKIP_NARROW] = 69;
+    CHECK_FALSE(bridge(100));
+}
+
+TEST_CASE("P3.2: shape_wall_bridge bridges the DC gap (sweep window)") {
+    uint8_t buf[FFT_BIN_COUNT];
+    for (size_t i = 0; i < FFT_BIN_COUNT; ++i) buf[i] = 75;
+    buf[FFT_DC_SPIKE_START - 1] = 72;  // DC-adjacent left bin at half power
+    const SignalExtent left_em{FFT_EDGE_SKIP_NARROW, FFT_DC_SPIKE_START - 1};
+    auto left_bridge = [&buf, &left_em](size_t peak) {
+        return shape_wall_bridge(
+            [&buf](size_t i) { return buf[i]; },
+            left_em, peak, FFT_BIN_COUNT, /*gate=*/6, /*noise_floor=*/50,
+            /*peak_margin=*/40, FFT_EDGE_SKIP_NARROW, /*has_dc_gap=*/true);
+    };
+    // Left sideband [6..119] reaches its far wall, crosses the DC bridge
+    // at half power, and the WHOLE right sideband [136..249] holds half
+    // power — one wall-to-wall emission (the primary sweep WiFi gate,
+    // audit D1).
+    CHECK(left_bridge(100));  // peak in the left sideband
+    // FPV relaxation (one-edge touch): the opposite sideband dips below
+    // clip → the bridge fails, a wide analog peak at the window edge is
+    // NOT rejected.
+    buf[200] = 60;
+    CHECK_FALSE(left_bridge(100));
+    buf[200] = 75;
+    // DC-adjacent bin below clip → no crossing.
+    buf[FFT_DC_SPIKE_START - 1] = 69;
+    CHECK_FALSE(left_bridge(100));
+    buf[FFT_DC_SPIKE_START - 1] = 72;
+    // Emission stops before the DC hole → it never attempted the bridge.
+    const SignalExtent short_em{FFT_EDGE_SKIP_NARROW, 100};
+    CHECK_FALSE(shape_wall_bridge(
+        [&buf](size_t i) { return buf[i]; },
+        short_em, 100, FFT_BIN_COUNT, 6, 50, 40, FFT_EDGE_SKIP_NARROW, true));
+
+    // Right sideband [136..249] mirrored: wall + DC bridge + full left
+    // sideband.
+    const SignalExtent right_em{FFT_DC_SPIKE_END,
+                                FFT_BIN_COUNT - FFT_EDGE_SKIP_NARROW - 1};
+    auto right_bridge = [&buf, &right_em](size_t peak) {
+        return shape_wall_bridge(
+            [&buf](size_t i) { return buf[i]; },
+            right_em, peak, FFT_BIN_COUNT, /*gate=*/6, /*noise_floor=*/50,
+            /*peak_margin=*/40, FFT_EDGE_SKIP_NARROW, /*has_dc_gap=*/true);
+    };
+    CHECK(right_bridge(150));  // peak in the right sideband
+    // One-edge touch: the LEFT sideband dips below clip → no bridge.
+    buf[50] = 60;
+    CHECK_FALSE(right_bridge(150));
+}
+
+TEST_CASE("P3.2: merge puts the 6b/6c publication at the earliest slot") {
+    // The dual-producer slot: SHAPE_SLOT_MAXW is where BOTH the mirror's
+    // raw 6b/6c walk and the detector's envelope-truth publication land
+    // (the ShapeGateBit tie is static_asserted in drone_scanner_ui.cpp —
+    // this host TU cannot see gate_activity.hpp).
+    CHECK(SHAPE_SLOT_MAXW == 2);
+    CHECK(SHAPE_SLOT_MAXW < SHAPE_SLOT_KURTOSIS);
+    CHECK(SHAPE_SLOT_MAXW < SHAPE_SLOT_SCORE);
+
+    // Detector rejected at 6b/6c, mirror passed everything it evaluated:
+    // THE publication path — red at slot 2 (X).
+    uint16_t mask = 0;
+    int8_t reason = -1;
+    merge_detector_reject(mask, reason, SHAPE_SLOT_MAXW);
+    CHECK(mask == static_cast<uint16_t>(1u << 2));
+    CHECK(reason == SHAPE_SLOT_MAXW);
+
+    // Mirror first-failed LATER in the chain (Step 9 = slot 5): the
+    // detector's 6b/6c reject sits EARLIER in chain order (chain order ==
+    // slot order among every producible slot), so it becomes the displayed
+    // first-fail — while the mask keeps BOTH bits, so both letters draw.
+    mask = static_cast<uint16_t>(1u << 5);
+    reason = 5;
+    merge_detector_reject(mask, reason, SHAPE_SLOT_MAXW);
+    CHECK(mask == static_cast<uint16_t>((1u << 5) | (1u << 2)));
+    CHECK(reason == SHAPE_SLOT_MAXW);
+
+    // Mirror first-failed EARLIER (Step 5 = slot 1): its first-fail keeps
+    // precedence — the detector publication never claims a pass, only its
+    // own reject, and slot 1 is the earlier reject of the merged chain.
+    mask = static_cast<uint16_t>(1u << 1);
+    reason = 1;
+    merge_detector_reject(mask, reason, SHAPE_SLOT_MAXW);
+    CHECK(mask == static_cast<uint16_t>((1u << 1) | (1u << 2)));
+    CHECK(reason == 1);
+
+    // "Not evaluated" (0x7F) yields to the detector's own outcome.
+    mask = 0;
+    reason = 0x7F;
+    merge_detector_reject(mask, reason, SHAPE_SLOT_MAXW);
+    CHECK(mask == static_cast<uint16_t>(1u << 2));
+    CHECK(reason == SHAPE_SLOT_MAXW);
 }
 
 TEST_SUITE_END();

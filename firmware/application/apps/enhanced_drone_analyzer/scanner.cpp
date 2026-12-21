@@ -2800,17 +2800,21 @@ bool DroneScanner::analyze_spectrum_shape_multi(
 
             SignalExtent det_extent{};
             int32_t peak_rssi = RSSI_MIN_DBM;
-            // PARALLEL SHAPE bookkeeping: written by apply_shape_filters()
-            // ONLY on success (contract F3, same as out_extent).
-            // MUST be loop-scoped, not hoisted above the branch:
-            // apply_shape_filters() does not write *out_verdict on a failed
-            // step, so a hoisted instance would retain the PREVIOUS
-            // candidate's result; a later success overwrites it, but the
-            // stale-read window is a landmine for anyone who later adds an
-            // else-branch read. Loop-scoped = the compiler reuses one 4-byte
-            // slot for every iteration, so this costs exactly the same as a
-            // hoisted instance.
-            // Stack: +4 bytes (one reused slot for the whole loop).
+            // PARALLEL SHAPE bookkeeping: on success, written by
+            // apply_shape_filters() with the full verdict (contract F3,
+            // same as out_extent). PHASE 3.1/3.2: the FOUR publication
+            // REJECT sites (Step 6b — 6c is sweep-only, reject_edge_
+            // clipped=false here — plus kurtosis and score combine) also
+            // write it on failure — reject_step (6b hands back a fresh
+            // zeroed verdict; kurtosis/score add the partially accumulated
+            // similarity fields of the REJECTED candidate).
+            // MUST be loop-scoped, not hoisted above the branch: a hoisted
+            // instance would retain the PREVIOUS candidate's result; a later
+            // success overwrites it, but the stale-read window is a landmine
+            // for anyone who later adds an else-branch read. Loop-scoped =
+            // the compiler reuses one 6-byte slot for every iteration, so
+            // this costs exactly the same as a hoisted instance.
+            // Stack: +6 bytes (one reused slot for the whole loop).
             ShapeVerdict shape_verdict{};
             if (apply_shape_filters(
                     shape_data, peak_bin, cfar_peaks[i].power,
@@ -3169,7 +3173,13 @@ bool DroneScanner::apply_shape_filters(
     // One snapshot at the top makes the whole 13-step chain consume a
     // single consistent view and drops one redundant derivation.
     // Verdict-identical: both old call sites consumed the same pure
-    // expression. Stack: +1 byte (register). SRAM: 0. Flash: ~8 bytes.
+    // expression. PHASE 3.2 closed the THIRD derivation: the Step-6b
+    // extent walk re-read shape_gate_margin() live inside the old
+    // emission_extent() member — the extraction into shape_emission_
+    // extent(gate, ...) made that read visible, and the call site below
+    // now consumes THIS snapshot too (byte-identical except in the torn
+    // window D3 exists to kill, where the snapshot is the correct value).
+    // Stack: +1 byte (register). SRAM: 0. Flash: ~8 bytes.
     const uint8_t gate_snapshot = shape_gate_margin();
 
     const uint8_t peak_margin = static_cast<uint8_t>(raw_peak - noise_floor);
@@ -3384,8 +3394,10 @@ bool DroneScanner::apply_shape_filters(
 
         // Step 6b: EMISSION EXTENT (the real MaxW semantics).
         // signal_width (Step 4) is the FRAGMENT above the peak-relative /3
-        // threshold; emission_extent() measures the WHOLE emission the
-        // fragment belongs to: the walk runs at the QUARTER-POWER level
+        // threshold; shape_emission_extent() (shape_gate_logic.hpp — the
+        // body moved there verbatim in PHASE 3.2, shared with the gate
+        // mirror) measures the WHOLE emission the fragment belongs to:
+        // the walk runs at the QUARTER-POWER level
         // (noise + max(margin/4, gate/3)) so shallow dips the fragment stopped
         // at now bridge (audit fix D2 — with the old half-power anchor the
         // extent was a strict subset of the fragment and this check could
@@ -3406,105 +3418,53 @@ bool DroneScanner::apply_shape_filters(
         // invisible to the p25-anchored quarter/half-power levels must stay
         // invisible to neither, or Step 6b would silently keep measuring the
         // crest curvature. Clean frames: width_floor == noise_floor, call is
-        // byte-identical.
-        const SignalExtent emission = emission_extent(
+        // byte-identical. GATE: the D3 single snapshot (was a live
+        // shape_gate_margin() read inside the old member — PHASE 3.2).
+        const SignalExtent emission = shape_emission_extent(
             [data](size_t i) noexcept { return data[i]; },
-            peak_idx, data_size, width_floor, peak_margin, edge_skip, has_dc_gap);
-        if (emission.width() > maxw_eff) return false;
+            peak_idx, data_size, gate_snapshot, width_floor, peak_margin,
+            edge_skip, has_dc_gap);
+        if (emission.width() > maxw_eff) {
+            // PHASE 3.2: publish the 6b outcome (slot 2 = the MaxW family
+            // letter X the overlay draws). The gate mirror now runs this
+            // same sub-rule from the shared body — but on RAW bins and the
+            // p25 shelf (divergences (4)/(5)) — so the detector's ENVELOPE
+            // verdict is the authority the one-directional merge prefers.
+            // Same narrow contract extension as the kurtosis/score sites:
+            // *out_verdict handed back on FAILURE only; F3 out_extent stays
+            // success-only (nothing written here); DB success-branch
+            // readers (similarity_pct) are unaffected — their loop-scoped
+            // instance is only read under `if (returns true)`.
+            if (out_verdict != nullptr) {
+                *out_verdict = ShapeVerdict{};
+                out_verdict->reject_step = SHAPE_SLOT_MAXW;
+            }
+            return false;
+        }
 
         // Step 6c: EDGE-CLIP GUARD (sweep-only; reject_edge_clipped=true).
-        // BOTH-EDGES RULE (FPV-relaxed): an emission is a clipped fragment
-        // ONLY when it spans the ENTIRE usable slice window (>= ~17.8 MHz
-        // wall-to-wall at the half-power level), which no FPV channel does
-        // (analog video at −6 dB: 8-14 MHz) but WiFi/BT-wide OFDM (20-40+
-        // MHz) does at EVERY sweep position.
-        // FIX (audit D1 — WAS DEAD CODE): the Step-4/emission walks are
-        // DC-gap bounded (has_dc_gap=true), so a single extent can touch at
-        // most ONE window wall (left sideband caps at bin 119, right starts
-        // at 136) — the old `clip_left && clip_right` on one extent was
-        // structurally false for EVERY peak and rejected nothing while the
-        // docs called this "the primary sweep WiFi gate". The rule now
-        // BRIDGES the DC gap: the emission must reach its FAR window wall at
-        // half power, its DC-adjacent bin must hold half power, the opposite
-        // DC-adjacent bin must hold half power, and the whole opposite
-        // sideband must hold half power up to its own wall — one continuous
-        // wall-to-wall emission across the window.
-        // Why not single-edge: the retune grid (f_min + k*step) is FIXED
-        // across passes, so a fat FPV peak (~10-15 MHz) sits at a fixed
-        // phase inside the slice — if that phase puts one skirt on the
-        // boundary, the old single-edge rule rejected it on EVERY pass
-        // (the "wide FPV sails past the scanner almost always" failure).
-        // One-edge touches never satisfy the bridge (the opposite sideband is
-        // not full) → the FPV relaxation survives; two adjacent emitters
-        // filling the window wall-to-wall are indistinguishable from one
-        // 17.8 MHz emission across the DC hole and are rejected as such.
-        // clip_level = half-power (peak − 6 dB floored at gate/3), as
-        // documented — it is >= emission_extent()'s quarter-power walk level,
-        // so wall tests are strictly stronger than the walk that found the
-        // boundary. DB scan passes false: VTX drift may sit at the DB window
-        // edge BY DESIGN and must not be rejected.
-        // Stack: ~20 bytes (levels, flags, counters). Flash: ~200 bytes.
-        // Worst case ~228 byte-compares, only when the emission already
-        // touches its far wall (rare) — no division, no float.
+        // BOTH-EDGES WALL-BRIDGE rule (audit D1): a clipped fragment is an
+        // emission spanning the ENTIRE usable window wall-to-wall ACROSS
+        // the DC gap — WiFi/BT-wide OFDM does that at every sweep position,
+        // no FPV channel does (the full rationale, the D1 dead-code fix,
+        // PATCH 2's far-wall gating and the clip-level derivation moved
+        // with the body to shape_gate_logic.hpp::shape_wall_bridge, the
+        // PHASE 3.2 single-author copy the gate mirror now shares).
+        // GATE: the D3 single snapshot; LEVELS: noise_floor (the p25
+        // shelf), NOT width_floor — byte-identical to the old inline block.
+        // Stack: ~0 bytes (helper locals). Flash: ~200 bytes (helper).
         if (reject_edge_clipped) {
-            // Gate from the SAME top-of-function snapshot as Step 3
-            // (SINGLE-SNAPSHOT GATE, dependency audit D3): one consistent
-            // view of config_ for the whole chain run.
-            const uint8_t gate_6c = gate_snapshot;
-            const uint8_t half_power_6c = static_cast<uint8_t>(peak_margin / 2);
-            const uint8_t gate_floor_6c =
-                (gate_6c >= 3) ? static_cast<uint8_t>(gate_6c / 3) : 1;
-            const uint8_t clip_elevation =
-                (half_power_6c > gate_floor_6c) ? half_power_6c : gate_floor_6c;
-            const uint16_t clip_level =
-                static_cast<uint16_t>(noise_floor) + clip_elevation;
-
-            bool spans_window = false;
-            if (!has_dc_gap) {
-                // Generic (DC-free) buffer: ONE walk can touch both walls —
-                // original both-edges semantics apply directly.
-                spans_window = (emission.left <= edge_skip)
-                    && (emission.right >= upper_limit - 1)
-                    && (data[edge_skip] >= clip_level)
-                    && (data[upper_limit - 1] >= clip_level);
-            } else if (peak_idx < FFT_DC_SPIKE_START) {
-                // Peak in the LEFT sideband [edge_skip..119]. Far wall = left
-                // window edge; DC crossing = emission reached bin 119 at
-                // continuation level (re-tested here at half power), and then
-                // the whole right sideband must hold half power to its wall.
-                // PATCH 2 (audit D1 follow-up): the O(width) sideband scan is
-                // now gated on BOTH the near (DC) and the FAR wall —
-                // spans_window requires wall_left anyway, so evaluating it
-                // first is behavior-identical (spans_window = wall_left &&
-                // wall_right unchanged) and makes the header comment ("~228
-                // byte-compares only when the emission already touches its far
-                // wall") literally true: emissions that reach the DC bridge
-                // but leave through ONE wall never run the scan.
-                // Stack: ~0 bytes (reuses existing locals).
-                const bool wall_left = (emission.left <= edge_skip)
-                    && (data[edge_skip] >= clip_level);
-                const bool dc_bridge = (emission.right >= FFT_DC_SPIKE_START - 1)
-                    && (data[FFT_DC_SPIKE_START - 1] >= clip_level);
-                bool wall_right = dc_bridge && wall_left;
-                for (size_t i = FFT_DC_SPIKE_END; wall_right && i < upper_limit; ++i) {
-                    if (data[i] < clip_level) wall_right = false;
+            if (shape_wall_bridge(
+                    [data](size_t i) noexcept { return data[i]; },
+                    emission, peak_idx, data_size, gate_snapshot,
+                    noise_floor, peak_margin, edge_skip, has_dc_gap)) {
+                // PHASE 3.2: same publication contract as the 6b site above
+                // — the mirror's raw walk can only PREDICT this rule, the
+                // detector's envelope verdict is the authority (slot 2 = X).
+                if (out_verdict != nullptr) {
+                    *out_verdict = ShapeVerdict{};
+                    out_verdict->reject_step = SHAPE_SLOT_MAXW;
                 }
-                spans_window = wall_left && wall_right;
-            } else {
-                // Peak in the RIGHT sideband [136..upper-1]: mirrored.
-                const bool wall_right = (emission.right >= upper_limit - 1)
-                    && (data[upper_limit - 1] >= clip_level);
-                const bool dc_bridge = (emission.left <= FFT_DC_SPIKE_END)
-                    && (data[FFT_DC_SPIKE_END] >= clip_level);
-                bool wall_left = dc_bridge && wall_right;
-                for (size_t i = FFT_DC_SPIKE_START - 1; wall_left && i >= edge_skip;) {
-                    if (data[i] < clip_level) wall_left = false;
-                    else if (i == edge_skip) break;
-                    else --i;
-                }
-                spans_window = wall_right && wall_left;
-            }
-            if (spans_window) {
                 return false;  // spans the whole window — wider than any FPV
             }
         }
@@ -4463,14 +4423,38 @@ bool DroneScanner::apply_shape_filters(
              static_cast<int32_t>(w2_eff)) / 10000;
         const bool ok = kurt_result.kurtosis_x10 >= kurt_limit;
         if (ok) verdict.sim_pass |= SHAPE_BIT_KURTOSIS;
-        if (!sens_parallel && !ok) return false;
+        if (!sens_parallel && !ok) {
+            // PHASE 3.1: Step 12 is MIRROR-SILENT (Steps 12-15 never run on
+            // the UI thread — gate_activity.hpp), so this reject alone could
+            // paint a false-green overlay marker. Record the slot and extend
+            // the F3 success-only contract AT THIS SITE (one of the four
+            // publication sites — with Step 6b/6c and the score combine):
+            // the verdict (reject_step = kurtosis) is handed back on failure
+            // too, for the per-frame publication wired in
+            // process_spectrum_sweep(). DB callers keep reading
+            // similarity_pct only in the success branch — loop-scoped
+            // instances make the failed-call write unreachable for them.
+            verdict.reject_step = SHAPE_SLOT_KURTOSIS;
+            if (out_verdict != nullptr) *out_verdict = verdict;
+            return false;
+        }
     }
 
     // ---- PARALLEL COMBINE (Sens ON only) ----
     // The HARD envelope already returned above at its legacy positions, so
     // reaching this line means every armed HARD step agreed. The similarity
     // group is the only remaining voice.
-    if (sens_parallel && !verdict.similarity_ok(sim_min_pct)) return false;
+    if (sens_parallel && !verdict.similarity_ok(sim_min_pct)) {
+        // PHASE 3.1: the score combine is MIRROR-SILENT (the mirror runs
+        // neither the D-ARM arming ladder nor similarity_pct) — the defect
+        // this publication exists for. Same narrow contract extension as the
+        // kurtosis site above: record the slot, hand the verdict back on
+        // FAILURE for the sweep-loop publication; no extent is written, so
+        // the F3 out_extent invariant below is untouched.
+        verdict.reject_step = SHAPE_SLOT_SCORE;
+        if (out_verdict != nullptr) *out_verdict = verdict;
+        return false;
+    }
 
     // F3 (audit LOW-4): the ONLY publication point of final_extent —
     // invariant "out_extent written iff returns true" now holds by
@@ -4480,12 +4464,18 @@ bool DroneScanner::apply_shape_filters(
     if (out_extent != nullptr) {
         *out_extent = final_extent;
     }
-    // PARALLEL SHAPE (F3 extension): out_verdict follows the SAME
-    // success-only contract as out_extent — written ONLY here, on the true
-    // return. A false return leaves the caller's loop-scoped instance
-    // untouched, which is why callers read it exclusively inside the
-    // `if (apply_shape_filters(..., &shape_verdict))` success branch and
-    // never after a failed call.
+    // PARALLEL SHAPE (F3 extension + PHASE 3.1/3.2): on the true return,
+    // *out_verdict receives the full verdict — the ONLY publication point
+    // of similarity_pct (out_extent below stays success-only by the F3
+    // invariant). The FOUR reject sites that extend this contract — Step
+    // 6b/6c in the hard envelope (PHASE 3.2: the mirror runs both from
+    // the shared body but on RAW data, so the envelope verdict publishes),
+    // kurtosis and score combine (PHASE 3.1, mirror-silent) — also write
+    // *out_verdict with reject_step set, for the per-frame reject
+    // publication. Every other false return still leaves the caller's
+    // loop-scoped instance untouched — success-branch readers (DB scan's
+    // similarity_pct) keep their no-stale-read invariant, and a failure
+    // reader must consult reject_step, never a similarity field.
     if (out_verdict != nullptr) {
         *out_verdict = verdict;
     }
@@ -4983,8 +4973,15 @@ void DroneScanner::process_spectrum_sweep(
     const ChannelSpectrum& spectrum,
     FreqHz center_freq,
     FreqHz f_min,
-    FreqHz f_max
+    FreqHz f_max,
+    ShapeRejectList* out_rejects
 ) noexcept {
+    // PHASE 3.1: clear the publication FIRST — every return path below
+    // (including the win_idx guard) must leave the caller with a list that
+    // describes THIS call only. The overlay path passes a stack-local list
+    // and reads it immediately after this call returns; nullptr (the FIFO
+    // drain path, no consumer) skips the store entirely.
+    if (out_rejects != nullptr) out_rejects->count = 0;
     // C2 guard: out-of-range window index must never kill sweep detection, and
     // the per-window integrator arrays below are indexed by win_idx.
     if (win_idx >= MAX_SWEEP_WINDOWS) return;
@@ -5587,12 +5584,21 @@ void DroneScanner::process_spectrum_sweep(
             shape_rssi = spectrum_value_to_dbm(cfar_peaks[p].power, total_gain);
         } else {
             SignalExtent det_extent{};
+            // PHASE 3.1: loop-scoped verdict (fresh {} = reject_step =
+            // SHAPE_REJECT_NONE each peak). Success writes the full verdict
+            // exactly as before — the publication ignores it, accepts are
+            // the mirror's own green to draw (one-directional rule). Only
+            // the FOUR publication sites inside apply_shape_filters (Step
+            // 6b/6c — PHASE 3.2, envelope truth; score combine and Step 12
+            // kurtosis — PHASE 3.1, mirror-silent) write this instance on
+            // FAILURE, with reject_step set to their ShapeGateBit slot.
+            ShapeVerdict shape_verdict{};
             if (!analyze_spectrum_shape_impl(
                     spectrum, peak_index, cfar_peaks[p].power,
                     noise_floor, width_floor, shape_rssi, FFT_EDGE_SKIP_NARROW,
                     total_gain,
                     &det_extent, /*reject_edge_clipped=*/true,
-                    /*out_verdict=*/nullptr, shape_data)) {
+                    &shape_verdict, shape_data)) {
                 // TBD-RESURRECTION GUARD (FIX): only peaks that cleared the
                 // Step 3 margin gate (cfg_margin == shape_gate_margin(),
                 // hoisted above) block TBD. Short-circuit order guards the
@@ -5602,6 +5608,22 @@ void DroneScanner::process_spectrum_sweep(
                     && (cfar_peaks[p].power - noise_floor) >= cfg_margin) {
                     shape_blocked_tbd = true;
                     note_shape_veto(cfar_peaks[p].bin);  // D5: persist across frames until sweep-step reset
+                }
+                // PHASE 3.1/3.2: publish the detector's reject for the
+                // gate overlay (false-green fix). A recorded reject
+                // cleared the margin gate by construction — the chain runs
+                // Step 3 first — so no extra condition here; the other
+                // mirror-visible rejects (the Step 3..11 fragment chain
+                // minus the 6b/6c sub-rules) keep the sentinel and stay
+                // unrecorded: the UI paints them from its own mirrored
+                // chain. PHASE 3.2: 6b/6c record at slot 2 even though the
+                // mirror now runs both — its raw walk is a prediction,
+                // this publication carries the detector's ENVELOPE outcome,
+                // and the merge only reddens.
+                if (out_rejects != nullptr
+                    && shape_verdict.reject_step != SHAPE_REJECT_NONE) {
+                    (void)out_rejects->add(peak_index,
+                                            shape_verdict.reject_step);
                 }
                 continue;  // This peak rejected by shape filter — try next peak
             }

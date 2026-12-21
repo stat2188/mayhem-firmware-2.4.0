@@ -461,41 +461,95 @@ Sweep Chart Legend (gate-activity overlay — render_gate_activity()):
 
     grey line     shelf floor (noise floor) — the "0" of the chart, pinned
                   to the bottom row (true shelf, unchanged)
-    magenta dash  Step-3 entry gate (margin_gate units above the shelf,
-                  placed on the bars' display scale), dashed 2-on/2-off,
-                  keyed with its VALUE at its left end — "mNNN" while the
-                  gate is noise-adaptive (Sens ON: the measurement, capped
-                  by Mar, sets it) or "MNNN" when Mar IS the gate — drawn
-                  only when the gate is set (non-zero) AND this band's
-                  detector shelf was measured this pass (line_shelf_valid —
-                  an unknown anchor draws NO line rather than a guessed
-                  one). Altitude = line_shelf + margin_gate: line_shelf is
-                  the band's detector reference (slice p25 + shelf offset,
-                  MIN over the pass) — the EXACT bar the detector's Step 3
-                  and this band's own verdicts judged against, so the line
-                  is the admission bar itself: a peak under it can never
-                  have produced a track (round-3 fix — the former anchor,
-                  the chart's own p15-of-EMA-max-hold shelf, sits above the
-                  slice p25 by the max-hold bias and drew the line above
-                  the real gate, letting below-line detections into the
-                  list; the verdict-derived anchor before that was rejected
-                  in audit DE-4 for tracking the data). The number matters
-                  because the
+    magenta dash  Step-3 entry gate — the band's PASS-MINIMUM ADMISSION BAR
+                  (line_bar, placed on the bars' display scale), dashed
+                  2-on/2-off, keyed with its VALUE at its left end — "mNNN"
+                  while the gate is noise-adaptive (Sens ON: the measurement,
+                  capped by Mar, sets it) or "MNNN" when Mar IS the gate —
+                  drawn only when this band's admission bar was measured this
+                  pass with a KNOWN gate (line_valid — an unknown anchor
+                  draws NO line rather than a guessed one). Altitude =
+                  line_bar = MIN over the pass of (slice p25 + shelf offset +
+                  THAT FRAME's effective Step-3 gate): the LOWEST bar the
+                  detector's Step 3 and this band's own verdicts judged
+                  against, so a peak under it can never have produced a
+                  track, and a green marker can never stand under it — the
+                  row mapping is SHARED with the markers (gate_line_math.hpp,
+                  one rounding/pin/clamp for both), so the comparison is
+                  exact and not an artefact of rounding.
+                  ROUND-4 FIX: the round-3 anchor was min(shelf) + the gate
+                  read at PASS END, i.e. TWO different frames. The gate is
+                  noise-adaptive, so a noise rise mid-pass pushed the line
+                  above an earlier frame's real bar and a peak that frame's
+                  Step 3 admitted was painted UNDER the line — a "detection
+                  below the line" no code path had admitted. Anchoring the
+                  SUM before the min removes the epoch mismatch by
+                  construction: min(shelf + gate) <= min(shelf) + gate(any
+                  single frame), so the line can only move DOWN relative to
+                  the old anchor. Earlier anchors, for the record: the
+                  chart's own p15-of-EMA-max-hold shelf (round-3 defect —
+                  the max-hold bias drew the line above the real gate and
+                  let below-line detections into the list) and the
+                  verdict-derived mean (rejected in audit DE-4 for tracking
+                  the data). The number matters because the
                   chart resolves only 256/h units per row (15.06 at the
                   17-px dual height) while the Mar encoder steps by 5 —
                   one click is 0.33 px, so the readback is the real
-                  feedback. The gate value is the UNCAPPED detector gate
-                  (shape_gate_display_try; on mutex contention the CACHED
-                  last effective gate — never the raw config value, which
-                  at Sens defaults is a CAP far above the real gate; a cold
-                  cache means no line) — never the UI-drain prefilter's
+                  feedback. The keyed VALUE is line_gate — the gate that
+                  produced the drawn altitude (read on the very slice that
+                  set the minimum, UNCAPPED: never the UI-drain prefilter's
                   SHAPE_ADAPT_PREFILTER_CAP, which would pin it at 10 for
-                  every Mar in Sens mode. It OVERLAYS the spectrum: the key
-                  and the reject letters use a transparent background, so
-                  the line draws over the picture without eating it.
+                  every Mar in Sens mode, and never the pass-end gate, which
+                  may belong to a different frame). Drained frames observe
+                  their bar too — they reach the detector and can produce
+                  tracks under the same line. It OVERLAYS the spectrum: the
+                  key and the reject letters use a transparent background,
+                  so the line draws over the picture without eating it.
+
+    cyan dash     RAW-MAR REFERENCE (round-5, audit B3) — where the Step-3
+                  admission bar WOULD sit if your Mar knob were applied
+                  verbatim: line_bar_raw = MIN over the pass of (slice p25 +
+                  shelf offset + the RAW config spectrum_margin), dashed
+                  1-on/3-off (the magenta line is 2-on/2-off) and keyed with
+                  its VALUE, "RNNN", at its left end. In Sens mode (the
+                  shipped default) Mar is only a CAP —
+                  gate = clamp(3σ, 8, Mar) <= Mar — so cyan sits at or ABOVE
+                  the magenta line and the GAP between them is the headroom
+                  your Mar knob leaves over what the detector actually
+                  admits: the number you are asking about when you turn the
+                  encoder, which the magenta line alone cannot show (it only
+                  ever showed what the detector did — its key "mNNN" vs the
+                  cyan "RNNN"). In fixed mode (Mar IS the gate) the two
+                  coincide and the cyan line is SUPPRESSED
+                  (gate_raw_line_visible()): two coincident dashed lines
+                  with two coincident keys are strictly worse information
+                  than one honest line — and the test is done in ROWS, not
+                  units, because rows are what the user sees. Drawn only when
+                  this band's raw anchor was measured this pass
+                  (line_valid_raw, an INDEPENDENT bit: an unknown admission
+                  bar must not hide the one reference we do know). Same
+                  machinery as the magenta line — the same GateLineAnchor
+                  accumulator folded from the SAME frames (live slices and
+                  the drained ones), the same "unknown ⇒ no line" rule, the
+                  same gate_line_rows() row mapping — so the pair is
+                  comparable row-for-row and neither can be a guess the
+                  other is not. Placement: both keys start at the chart's
+                  left edge; when their rows are closer than one glyph
+                  height (the normal case at small Mar gaps) the cyan key
+                  steps RIGHT past the widest possible magenta key, and BOTH
+                  lines' dashes start past that widest key block, so neither
+                  the dash phase nor the number jumps when a value crosses
+                  10 or 100 or when the cyan line appears. The "R" here is
+                  the KEY's letter (cyan, at the line's left end) — not the
+                  stacked reject letter "R" = Step 8 Peak Ratio above a
+                  peak.
 
     2-px marker   a top-K candidate at its TRUE RF column, height = its
-                  power above the bars' display floor:
+                  power above the bars' display floor, through the SAME
+                  rounding/pin/clamp as the gate line (gate_line_math.hpp):
+                  a marker whose power is >= line_bar is therefore always at
+                  or above the line — never one row under it, which is what
+                  the old truncate-vs-round split used to allow.
                     green  = cleared the whole chain (Steps 3-11)
                     red    = a step rejected it
                     grey   = not evaluated (structurally unusable bin:
@@ -509,7 +563,23 @@ Sweep Chart Legend (gate-activity overlay — render_gate_activity()):
     W  Step 5  Min Width   X  Step 6  Max Width
     S  Step 7  Sharpness   R  Step 8  Peak Ratio
     V  Step 9  Valley      F  Step 10 Flatness
-    Y  Step 11 Symmetry
+    Y  Step 11 Symmetry    K  Step 12 Kurtosis
+    C  Sens score combine  (K/C are DETECTOR-side: the overlay draws them
+                           from the detector's published reject record, not
+                           from its own chain — Steps 12/score never run on
+                           the UI thread)
+    X = the WHOLE MaxW family (PHASE 3.2): the Step-6 fragment, the Step-6b
+        emission extent (quarter-power walk + half-power trim — shallow dips
+        bridge and MaxW maps to the REAL bandwidth) and the Step-6c
+        wall-bridge edge-clip (sweep only — one wall-to-wall emission across
+        the DC gap; WiFi-class, no FPV channel spans the window). The three
+        run in chain order 6 → 6b → 6c, so they fold into ONE slot/letter
+        and first-fail stays the earliest step. The overlay computes 6b/6c
+        from the detector's OWN bodies (shape_gate_logic.hpp) on RAW bins,
+        while the detector walks the spatial envelope: for peaks the
+        detector actually evaluated its envelope-truth reject publishes into
+        this same slot (one-directional merge), so the raw walk is only a
+        PREDICTION — it can add red, never green the detector denied.
 
   Placement: the group is anchored above its own peak (clearing both the
   bars and the white Savitzky-Golay smoothing line, which can overshoot a
@@ -1359,10 +1429,18 @@ below matches the scanner.cpp comments 1:1 (DB executes 13→15, sweep
   кадре были на 2 dB строже первичного). Это консистентно с архитектурой D-B
   (Step 13 по определению DB-primary-only) и НЕ является регрессией.
 
-  Публикация: ShapeVerdict записывается ТОЛЬКО при return true — тот же
-  success-only контракт, что и у out_extent (инвариант F3). Sweep оставляет
-  out_verdict = nullptr: у него нет ни Step 13, ни ShapeDetection, куда
-  положить score.
+  Публикация: ShapeVerdict записывается при return true — тот же
+  success-only контракт, что и у out_extent (инвариант F3) — и, начиная с
+  PHASE 3.1/3.2, ЕЩЁ на четырёх сайтах публикации отказа (Step 6b/6c,
+  kurtosis, score combine): они отдают СВЕЖИЙ экземпляр с одним
+  reject_step (слот ShapeGateBit — для merge в гейт-оверлее), поэтому
+  читатели success-ветки (similarity_pct в DB) сохраняют свой no-stale-
+  read инвариант, а читатель отказа обязан смотреть reject_step, а не
+  поле score; любой другой false-return оставляет loop-scoped экземпляр
+  вызывающего нетронутым. Sweep больше НЕ оставляет out_verdict =
+  nullptr (PHASE 3.1): он передаёт loop-scoped локальный экземпляр —
+  Step 13 и ShapeDetection у него по-прежнему нет, куда положить score,
+  но публикация отказа нужна гейт-оверлее (ShapeRejectList, свип-кадр).
 
   ==== Tracking-layer post-filters — run AT TRACKING TIME, i.e. only after
   ==== the in-frame verdict (shape-passed Steps 1-12 OR TBD-confirmed) ====
@@ -1594,8 +1672,8 @@ Key BSS Structures:
 
 Key HEAP Structures (members of the heap-allocated DroneScannerUI):
   spectrum_buffer_    — ChannelSpectrum (256 bytes)
-  sweep_[4]           — SweepWindow array (~1,640 bytes: 410 B per window —
-                       240 B composite + 64 B gate verdicts + 106 B metadata,
+  sweep_[4]           — SweepWindow array (~1,600 bytes: 400 B per window —
+                       240 B composite + 64 B gate verdicts + 96 B metadata,
                        sizeof; it used to be ~2,272 B with the removed
                        composite_env[240] x 4)
   gate_verdicts_      — DroneDisplay marker set (8 x 16 B = 128 bytes)
@@ -2081,6 +2159,87 @@ WiFi — ШИРОКОПОЛОСНЫЙ сигнал (20-40+ МГц), а окно 
 ================================================================================
   END OF DOCUMENTATION
   Generated: 2026-09-06
+  Updated:   2026-12-20 (PHASE 3 "the overlay must not lie" — detector
+             reject PUBLICATION (3.1) + shared 6b/6c (3.2)): (3.1)
+             apply_shape_filters() hands its FOUR reject outcomes back
+             through an out-param (ShapeRejectRecord/List in
+             shape_gate_logic.hpp): the two mirror-silent paths (score
+             combine, Step-12 kurtosis) and — (3.2) — the Step-6b/6c
+             width sub-rules, published at slot 2 from the detector's
+             ENVELOPE walk. The UI folds each record into its verdict
+             ONE-DIRECTIONALLY (merge_detector_reject, earliest-slot-wins:
+             among every producible slot chain order == slot order), so a
+             mirror PASS can no longer paint a candidate the detector
+             rejected (the false-green on the sweep WiFi gate), while a
+             detector ACCEPT never erases the mirror's own rejection.
+             (3.2) Step 6b (emission extent) and Step 6c (wall-bridge
+             edge-clip) moved out of scanner.hpp/cpp into
+             shape_gate_logic.hpp — bodies identical, the gate became an
+             explicit parameter, and the detector call now passes its D3
+             gate_snapshot (closing the LAST mid-chain gate derivation:
+             the old member re-read shape_gate_margin() live inside the
+             6b walk) — so the gate mirror runs the SAME two bodies on
+             its raw slice and folds both into the Step-6 slot (X):
+             KNOWN DIVERGENCE (3) is CLOSED; the residual is a pure DATA
+             difference (raw vs envelope, p25 shelf vs width_floor —
+             divergences (4)/(5) in gate_activity.*), never a rule
+             difference, and the publication supplies the envelope truth
+             for evaluated peaks. 6c mirrors unconditionally (it is not
+             user-configurable and the overlay is sweep-only — exact
+             detector parity); 6b mirrors under maxw_limit > 0 (parity
+             with the detector's raw, non-eased cap). Legend: the X entry
+             now documents the 6b/6c sub-rules, and the K (kurtosis) /
+             C (score) letters were added to the reject-letter table —
+             drawable since 3.1 but previously unlisted. Host tests: 54
+             TEST_CASEs / 3929 assertions (+7 P3.2: extent bridging,
+             gate/3 floor, hysteresis trim, degenerate bounds, wall-bridge
+             both-walls/DC-gap/one-edge/clip-floor, earliest-slot merge),
+             cppcheck 0 errors, firmware build warning-free)
+  Updated:   2026-12-19 (round-5 "your Mar knob vs the detector" (audit B3):
+             a SECOND, CYAN dashed reference line (COLOR_GATE_RAW) keyed
+             "RNNN", at min over the pass of (slice p25 + shelf offset +
+             the RAW config spectrum_margin) — where the Step-3 admission
+             bar WOULD sit if your Mar were applied verbatim. In Sens mode
+             Mar is only a CAP (gate = clamp(3σ, 8, Mar) <= Mar), so the gap
+             between the cyan and the magenta line is the headroom Mar
+             leaves over the real admission bar — the number the encoder is
+             actually asking about — which the single magenta line could not
+             show (it only ever showed what the detector DID). Suppressed
+             when it would land on the SAME ROW as the magenta line
+             (gate_raw_line_visible(), rows and not units: at the shipped
+             defaults Mar 10 vs a gate in [8, 10] the pair coincides, and
+             two coincident lines are worse than one honest line); its own
+             line_valid_raw bit, so an unknown admission bar never hides the
+             one reference we do know; the same GateLineAnchor accumulator
+             over the same live + drained frames and the same row mapping,
+             so the pair is comparable row-for-row. Keys are both
+             left-aligned — the cyan one steps right when the rows are
+             closer than a glyph height — and BOTH lines' dashes start past
+             the widest possible key block, so the dash phase and the
+             readback never jump when a value crosses 10 or 100. SweepWindow
+             += 3 B (gate_line_raw), absorbed by the alignment padding:
+             sizeof still 400 B, probed at HEAD and after this round.
+             Host tests: +3 TEST_CASEs over gate_raw_line_visible(), incl. a
+             Sens-mode no-crossing sweep of shelf x Mar x gate)
+  Updated:   2026-12-18 (round-4 "detections below the gate line": (1) the
+             magenta line's anchor moved from min(shelf) + the gate read at
+             PASS END to the pass MIN of (shelf + THAT FRAME's gate) —
+             GateLineAnchor (gate_line_math.hpp), accumulated per slice from
+             the SAME GateOverlay snapshot the verdicts are judged with and
+             from the drained frames that reach the detector, so shelf and
+             gate always come from ONE frame and the line is a true lower
+             bound of every admission bar (the old two-frame anchor rose
+             above earlier bars as soon as the noise rose mid-pass, painting
+             a peak its own Step 3 admitted under the line); (2) line and
+             markers now share ONE row mapping (round-to-nearest, pinned
+             >= 2 rows, clamped to the chart) — the marker used to truncate
+             while the line rounded, so a marker exactly on its bar could
+             stand one row under the line; (3) the numeric key reads
+             line_gate, the gate that produced the drawn altitude, and a
+             contended push can no longer move the line (it is anchored per
+             slice; the cached effective gate now feeds only the Step-3
+             mirror). Host tests: +10 TEST_CASEs over gate_line_math.hpp,
+             incl. an exhaustive marker-row >= line-row invariant check)
   Updated:   2026-12-17 (round-3 MAR admission audit: (1) TBD is now an
              ABOVE-GATE rescue integrator only —
              sweep_tbd_effective_threshold() floors the confirm AND both
@@ -2092,7 +2251,9 @@ WiFi — ШИРОКОПОЛОСНЫЙ сигнал (20-40+ МГц), а окно 
              altitude anchor moved from the chart's p15-of-EMA-max-hold
              shelf to the band's DETECTOR shelf (slice p25 + shelf offset,
              MIN over the pass — GateOverlay.line_shelf/line_shelf_valid,
-             per band), so the line sits exactly at the Step-3 admission
+             per band; round-4 renamed and re-anchored this pair to
+             GateOverlay.line_bar/line_gate/line_valid), so the line sits
+             exactly at the Step-3 admission
              bar: a peak drawn under it can never have produced a track,
              and it is not drawn at all until the shelf is measured;
              (3) the gate-line mutex-contention fallback is the CACHED last

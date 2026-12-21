@@ -710,10 +710,28 @@ constexpr uint32_t COLOR_DET_WINDOW = 0xFFFF0000;
  *       the same signal the bars are max-held from). It now marks the one
  *       number a user needs to read a red gate marker against: the margin
  *       floor Step 3 applies before any other shape gate is consulted.
- * @note Drawn dashed (2 px on / 2 px off) at (margin_gate * chart_h) >> 8
- *       above the chart floor by render_gate_activity().
+ * @note Drawn dashed (2 px on / 2 px off) at the band's pass-minimum
+ *       admission bar (GateOverlay::line_bar), mapped through
+ *       gate_overlay_rows() in gate_line_math.hpp (round to nearest, pinned
+ *       to >= 2 rows), by render_gate_activity().
  */
 constexpr uint32_t COLOR_GATE_FLOOR = 0xFFFF00FF;
+
+/**
+ * @brief RAW-Mar reference line (round-5, B3) — the second dashed line.
+ * @note CYAN — deliberately a different hue from COLOR_GATE_FLOOR (magenta)
+ *       so the two stay tellable apart in the 2-px dash pattern, and it is
+ *       the hue spectrum_preview_widget.cpp already uses for its own "this is
+ *       a REFERENCE, not data" line (the ratio line).
+ * @note Drawn ONLY where it differs from the magenta line by at least one
+ *       row (gate_raw_line_visible() in gate_line_math.hpp): it sits at
+ *       min(shelf) + the raw config Mar, i.e. where your Mar knob WOULD put
+ *       the admission bar, while the magenta line sits at the bar the
+ *       detector actually used. In Sens mode Mar is only a CAP, so cyan is at
+ *       or above magenta and the gap between them is the headroom Mar leaves
+ *       over the real gate.
+ */
+constexpr uint32_t COLOR_GATE_RAW = 0xFF00FFFF;
 
 // ============================================================================
 // FFT Bin Layout Constants (HackRF baseband: 256-bin FFT)

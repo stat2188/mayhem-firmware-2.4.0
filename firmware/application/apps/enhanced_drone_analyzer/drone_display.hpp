@@ -871,9 +871,14 @@ private:
      *       a marker column and a bar column are the same pixel column.
      *       Every invocation repaints the whole marker set — that is what
      *       keeps markers alive under the incremental column redraws.
-     * @note Draws FOUR things: the shelf floor line (always), the Step-3
-     *       margin-gate line from gate_overlay_.margin_gate (when != 0 —
-     *       keyed with its value, "mNNN"/"MNNN" per gate_overlay_.gate_mode),
+     * @note Draws FIVE things: the shelf floor line (always), the Step-3
+     *       gate line at gate_overlay_.line_bar[band] (when that band's
+     *       line_valid bit is set — keyed with line_gate[band]'s value, the
+     *       gate that produced the drawn altitude, "mNNN"/"MNNN" per
+     *       gate_overlay_.gate_mode), the round-5 raw-Mar reference line at
+     *       gate_overlay_.line_bar_raw[band] (cyan, keyed "RNNN", when that
+     *       band's line_valid_raw bit is set AND it lands on a different row
+     *       — gate_raw_line_visible()),
      *       and the verdict markers + stacked reject letters (when count !=
      *       0) — so a pass with zero verdicts still shows the user what the
      *       gate was.
@@ -895,20 +900,26 @@ private:
         const uint8_t* composite,
         size_t composite_size
     ) noexcept {
-        if (gate_verdict_count_ == 0 && gate_overlay_.margin_gate == 0) {
+        if (gate_verdict_count_ == 0 && gate_overlay_.margin_gate == 0 && (gate_overlay_.line_valid & 0x03u) == 0 && (gate_overlay_.line_valid_raw & 0x03u) == 0) {
             band.glyph_log.count = 0;
             return;
         }
-        // GATE-LINE ANCHOR (round-3): per band, the DETECTOR shelf the band's
-        // verdicts were judged against (GateOverlay::line_shelf) — NOT the
-        // chart's own p15-persist shelf, which runs hot by the max-hold bias
-        // and drew the line above the real admission bar. band_idx_ is fixed
-        // at construction (0 = upper band, 1 = lower band) and mirrors the
+        // GATE-LINE ANCHOR (round-4): per band, the band's pass-MINIMUM
+        // ADMISSION BAR (GateOverlay::line_bar) — the lowest (shelf + gate)
+        // any frame of the pass was judged against — NOT the chart's own
+        // p15-persist shelf (which runs hot by the max-hold bias) and NOT
+        // min(shelf) + the pass-end gate (which rose above earlier frames'
+        // bars whenever the noise rose mid-pass). band_idx_ is fixed at
+        // construction (0 = upper band, 1 = lower band) and mirrors the
         // window slot push_gate_verdicts() filled from. Invalid bit → the
-        // renderer draws markers but no line (never guess an anchor).
+        // renderer draws markers but no line (never guess an anchor). The
+        // round-5 raw-Mar pair is gated by its OWN bit (raw_ok): an unknown
+        // admission bar must not hide the one reference we do know.
         const uint8_t bi = static_cast<uint8_t>(band.band_idx_ & 1u);
-        const bool shelf_ok =
-            ((gate_overlay_.line_shelf_valid >> bi) & 1u) != 0;
+        const bool line_ok =
+            ((gate_overlay_.line_valid >> bi) & 1u) != 0;
+        const bool raw_ok =
+            ((gate_overlay_.line_valid_raw >> bi) & 1u) != 0;
         render_gate_activity(
             painter,
             gate_verdicts_.data(),
@@ -916,10 +927,13 @@ private:
             x0, y0, w, h,
             f_min, f_max,
             noise_floor,
-            gate_overlay_.margin_gate,
             gate_overlay_.gate_mode,
-            shelf_ok ? gate_overlay_.line_shelf[bi] : uint8_t{0},
-            shelf_ok,
+            line_ok ? gate_overlay_.line_bar[bi] : uint8_t{0},
+            line_ok ? gate_overlay_.line_gate[bi] : uint8_t{0},
+            line_ok,
+            raw_ok ? gate_overlay_.line_bar_raw[bi] : uint8_t{0},
+            raw_ok ? gate_overlay_.line_gate_raw[bi] : uint8_t{0},
+            raw_ok,
             composite,
             composite_size,
             smooth_radius_,

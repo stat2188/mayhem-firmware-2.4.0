@@ -86,3 +86,6 @@ venv/
 
 # submodule diff scratch file (blocks commit in VS Code)
 hackrf.diff
+
+# Host test build artifacts (doctest binaries)
+/firmware/test/*/build/

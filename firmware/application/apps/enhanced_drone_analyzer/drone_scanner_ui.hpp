@@ -16,6 +16,8 @@
 
 #include "drone_types.hpp"
 #include "constants.hpp"
+#include "gate_line_math.hpp"
+#include "shape_gate_logic.hpp"  // ShapeRejectList (detector reject publication)
 #include "static_labels.hpp"
 #include "slot_counter.hpp"
 #include "scanner.hpp"
@@ -224,9 +226,15 @@ private:
     // Contention fallback cache for the EFFECTIVE Step-3 gate: the last non-0
     // value shape_gate_display_try() returned (build_gate_overlay). Used only
     // while the DATA_MUTEX is contended — the raw config value must NOT be the
-    // fallback (at Sens defaults Mar is a CAP: raw Mar draws the gate line far
-    // above the detector's real admission bar, the round-3 "detections below
-    // the line" defect). Cold cache (0) → margin_gate 0 → no line, honest.
+    // fallback (at Sens defaults Mar is a CAP: raw Mar is far above the
+    // detector's real admission bar). Cold cache (0) → margin_gate 0 → the
+    // mirror's Step-3 is SKIPPED (a bar cannot be enforced from data we do
+    // not have; the remaining gates still judge) — the documented residual,
+    // never a silently-loosened number.
+    // ROUND-4: this cache now feeds ONLY the Step-3 judgement in
+    // evaluate_candidate_gates. The drawn gate line is anchored per slice
+    // (SweepWindow::gate_line), so a contended read at push time can no
+    // longer move it — the epoch/staleness defect is gone from the line.
     // SRAM: 1 B.
     uint8_t last_effective_gate_{0};
 
@@ -262,8 +270,9 @@ private:
 
     /**
      * @brief Encapsulates all state for a single sweep window (Meyers: replace duplication with data)
-     * @note SRAM: composite 240 B + gate verdicts 65 B + 106 B metadata
-     *       = 410 B per window (sizeof) → 1,640 B for MAX_SWEEP_WINDOWS (4).
+     * @note SRAM: composite 240 B + gate verdicts 64 B + 96 B metadata
+     *       = 400 B per window (sizeof — probed, see the guard below)
+     *       → 1,600 B for MAX_SWEEP_WINDOWS (4).
      * @note Stored in `sweep_[]`, a member of this view — and the view itself is
      *       heap-allocated (view_factory.hpp `new T`), so these bytes are heap,
      *       NOT .bss. .bss and the heap share one arena (__heap_base__ = _end),
@@ -286,20 +295,36 @@ private:
         // per window (260 B total), replacing a 960 B envelope buffer.
         std::array<GateVerdict, GATE_VERDICTS_PER_WINDOW> gate_verdicts{};
         uint8_t gate_verdict_count{0};
-        // GATE-LINE ANCHOR — this window's DETECTOR shelf (compute_slice_shelf
-        // + sweep_shelf_offset), accumulated as the MINIMUM over the pass and
-        // handed to DroneDisplay with the verdicts (push_gate_verdicts →
-        // GateOverlay::line_shelf). The gate line is drawn margin_gate units
-        // above it, i.e. at the detector's real admission bar: min() over the
+        // GATE-LINE ANCHOR — this window's pass-MINIMUM ADMISSION BAR
+        // (GateLineAnchor: min over the pass of slice p25 + sweep_shelf_offset
+        // + THAT FRAME's effective Step-3 gate, plus the gate that produced
+        // it), handed to DroneDisplay with the verdicts (push_gate_verdicts →
+        // GateOverlay::line_bar/line_gate). The gate line is drawn AT this
+        // bar, i.e. at the lowest detector bar of the pass: min() over the
         // pass makes the line a LOWER bound of every frame's bar, so a peak
-        // under the line can never have been admitted (round-3 fix — the old
-        // chart-shelf anchor, p15 of the EMA max-hold persist, sat above the
-        // slice p25 by the max-hold bias and let below-line peaks into the
-        // list). valid = false until the first evaluated slice of the pass;
+        // under the line can never have been admitted.
+        // ROUND-4 FIX: the previous anchor was min(shelf) + the gate read at
+        // PASS END — two different frames. The gate is noise-adaptive, so a
+        // noise rise mid-pass pushed the line above earlier frames' bars and
+        // a peak its own Step 3 admitted was painted under the line. Anchoring
+        // the SUM before the min removes the epoch mismatch by construction.
+        // valid = false until the first evaluated slice of the pass with a
+        // KNOWN gate (a contended/unknown gate is dropped, never folded in);
         // the renderer draws NO line while invalid (never guess an anchor).
-        // SRAM: 2 B per window (8 B total), inside the 256 B metadata budget.
-        uint8_t gate_line_shelf{0};
-        bool gate_line_shelf_valid{false};
+        // SRAM: 3 B per window (12 B total), inside the 256 B metadata budget.
+        GateLineAnchor gate_line{};
+        // RAW-MAR REFERENCE ANCHOR (round-5, audit B3) — the SAME accumulator
+        // with the raw config spectrum_margin standing in for the per-frame
+        // gate: min over the pass of (slice p25 + offset + Mar). It feeds
+        // GateOverlay::line_bar_raw/line_gate_raw/line_valid_raw, i.e. the
+        // cyan "where your Mar knob would put the bar" line that shows how
+        // much headroom Mar leaves over the real admission bar (in Sens mode
+        // Mar is only a CAP, so this sits at or above gate_line's bar).
+        // Observed from the same slices (and the same drained frames) as
+        // gate_line, so the two lines are comparable row-for-row; gate == 0
+        // (Mar unset) is dropped by the helper exactly as for gate_line.
+        // SRAM: 3 B per window (12 B total), inside the 256 B metadata budget.
+        GateLineAnchor gate_line_raw{};
         FreqHz f_min{0};
         FreqHz f_max{0};
         FreqHz f_center{0};
@@ -485,29 +510,45 @@ private:
      *                   process_spectrum_sweep — that divergence is documented
      *                   with evaluate_candidate_gates).
      * @param slice_freq Slice center the frame was captured at (`fft_freq`).
+     * @param detector_rejects THIS frame's mirror-silent detector rejects
+     *        (PHASE 3.1 publication from process_spectrum_sweep() — score
+     *        combine / Step 12 kurtosis, see shape_gate_logic.hpp): any
+     *        stored verdict whose bin matches a record within
+     *        SHAPE_REJECT_MATCH_TOL is folded through merge_detector_reject
+     *        — one-directional: the publication can only FAIL a candidate
+     *        the mirror passed, never clear one the mirror failed.
      * @pre   Called on the UI thread, on exactly the frames for which
      *        spend_detector_look() returned true — same cadence, same budget
-     *        as process_spectrum_sweep().
+     *        as process_spectrum_sweep(), so the list describes exactly the
+     *        detector run this call mirrors.
      * @note  Zero-overhead: shape detection OFF (or no candidate above the
      *        frame shelf) ⇒ no chain runs at all.
      * @note  Stack: ~60 B (rank arrays + one GateVerdict). No heap, no FP.
      */
-    void evaluate_gate_verdicts(SweepWindow& win, const uint8_t* bins, FreqHz slice_freq) noexcept;
+    void evaluate_gate_verdicts(SweepWindow& win, const uint8_t* bins, FreqHz slice_freq,
+                                const ShapeRejectList& detector_rejects) noexcept;
 
     /**
      * @brief Snapshot the shape-chain gate limits the detector is using.
      * @return GateOverlay built from g_workspace_cfg + the scanner's
      *         EFFECTIVE Step-3 margin (shape_gate_display_try — UNCAPPED)
      *         plus the gate_mode that says which law produced it, plus the
-     *         per-band line anchor (line_shelf/line_shelf_valid: each
-     *         displayed band's MIN detector shelf over the pass, the
-     *         altitude the gate line is drawn at). 0 in every field the
-     *         snapshot cannot determine = that gate is off, per GateOverlay
-     *         contract; on margin-gate mutex contention the CACHED last
-     *         effective gate is used (never the raw config value — at Sens
-     *         defaults Mar is a CAP, so raw Mar would draw a line far above
-     *         the detector's real admission bar), and only a cold cache
-     *         (no effective gate ever read) yields 0 = no line.
+     *         per-band line anchor (line_bar/line_gate/line_valid: each
+     *         displayed band's pass-MINIMUM admission bar and the gate that
+     *         produced it — the altitude the gate line is drawn AT) plus the
+     *         round-5 raw-Mar reference pair (line_bar_raw/line_gate_raw/
+     *         line_valid_raw: the same anchor computed with the raw config
+     *         spectrum_margin instead of the per-frame gate — the cyan
+     *         "where your Mar knob would put the bar" line). 0 in
+     *         every field the snapshot cannot determine = that gate is off,
+     *         per GateOverlay contract; on margin-gate mutex contention the
+     *         CACHED last effective gate is used for the Step-3 judgement
+     *         (never the raw config value — at Sens defaults Mar is a CAP,
+     *         so raw Mar would judge looser than the detector), while the
+     *         LINE itself comes from the per-slice anchor and is therefore
+     *         unaffected by contention. A cold cache (no effective gate ever
+     *         read) yields 0 = no Step-3, and a pass with no known-gate
+     *         slice yields no anchor = no line.
      * @note  Single source of truth for BOTH consumers: the verdict chain
      *        (evaluate_gate_verdicts) and the renderer (set_gate_overlay →
      *        the Step-3 floor line), so a limit can never be enforced by one
@@ -599,8 +640,13 @@ private:
     // above only counts the two intentional arrays, so a future per-frame
     // scratch (the classic regression here: a 240-256 B envelope/lookaside
     // buffer inside SweepWindow) would sail past it. sizeof(SweepWindow) today
-    // is 410 B (240 composite + 64 verdicts + 106 metadata — eight u64 FreqHz
-    // fields drive the alignment, +2 B for the gate-line anchor pair); the
+    // is 400 B (240 composite + 64 verdicts + 96 metadata) — PROBED, not
+    // guessed: an incomplete-type sizeof probe measured 400 B both at HEAD
+    // and after round-4/round-5. The eight u64 FreqHz fields drive the
+    // alignment, and the two 3-byte GateLineAnchors round-4 added and round-5
+    // duplicated (gate_line + gate_line_raw, bar/gate/valid each) landed
+    // inside the padding before the first FreqHz, so the total did not move:
+    // 400 B before, 400 B after. The
     // 256 B of metadata headroom below is enough for real fields and small
     // enough that re-adding one scratch buffer fails the build.
     static_assert(sizeof(SweepWindow) <=
