@@ -55,7 +55,7 @@
 #include "ui_text_editor.hpp"
 #include "ui_touchtunes.hpp"
 // #include "ui_weatherstation.hpp"
-#include "ui_subghzd.hpp"
+// #include "ui_subghzd.hpp"  # disabled: SubGhzD app removed with the PSGD baseband
 #include "ui_battinfo.hpp"
 #include "ui_external_items_menu_loader.hpp"
 
@@ -106,7 +106,7 @@ const NavigationView::AppList NavigationView::appList = {{
     {"pocsag", "POCSAG", RX, Color::green(), &bitmap_icon_pocsag, &create_view<POCSAGAppView>},
     // {"radiosonde", "Radiosnde", RX, Color::green(), &bitmap_icon_sonde, new ViewFactory<SondeView>()},
     {"search", "Search", RX, Color::yellow(), &bitmap_icon_search, &create_view<SearchView>},
-    {"subghzd", "SubGhzD", RX, Color::yellow(), &bitmap_icon_remote, &create_view<SubGhzDView>},
+    // {"subghzd", "SubGhzD", RX, Color::yellow(), &bitmap_icon_remote, &create_view<SubGhzDView>},  # disabled: removed with the PSGD baseband
     // {"weather", "Weather", RX, Color::green(), &bitmap_icon_thermometer, new ViewFactory<WeatherView>()},
     /* TX ********************************************************************/
     {"aprstx", "APRS TX", TX, ui::Color::green(), &bitmap_icon_aprs, &create_view<APRSTXView>},

@@ -490,10 +490,15 @@ DeclareTargets(PWFM wfm_audio)
 
 ### SubGhz Decoders
 
-set(MODE_CPPSRC
-	proc_subghzd.cpp
-)
-DeclareTargets(PSGD subghzd)
+# Disabled: only the internal SubGhzD app (ui_subghzd.cpp + its appList entry
+# in ui_navigation.cpp) ran the PSGD image - all three are commented out
+# together. WeatherStation / ProtoView / SubCarRx only SEND the
+# SubGhzFPRxConfigureMessage API (baseband_api) to their OWN basebands and
+# never load PSGD, so they are unaffected. Frees ~19.7 KB of baseband.img.
+# set(MODE_CPPSRC
+# 	proc_subghzd.cpp
+# )
+# DeclareTargets(PSGD subghzd)
 
 
 ### Weather Stations
@@ -799,7 +804,10 @@ add_custom_command(
 	OUTPUT hackrf.img
 	COMMAND ${LZ4} -f -9 ${HACKRF_FIRMWARE_BIN_IMAGE} hackrf.lz4
 	COMMAND python3 ${MAKE_IMAGE_CHUNK} hackrf.lz4 HRF1 hackrf.img
-	DEPENDS ${HACKRF_FIRMWARE_BIN_FILENAME} ${MAKE_IMAGE_CHUNK}
+	# DEPENDS must be the full path: the bare filename resolved to a file that
+	# does not exist in this binary dir, CMake dropped it, and hackrf.img never
+	# regenerated when hackrf_usb_ram.bin changed (stale HRF1 chunk).
+	DEPENDS ${HACKRF_FIRMWARE_BIN_IMAGE} ${MAKE_IMAGE_CHUNK}
 	VERBATIM
 )
 
