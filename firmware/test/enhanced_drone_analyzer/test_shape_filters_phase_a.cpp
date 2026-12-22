@@ -104,22 +104,46 @@ TEST_CASE("A-3: wide-fragment waiver rescues a below-floor margin") {
 }
 
 // ---------------------------------------------------------------------------
-// A-5 — 3σ IQR auto-gate clamp: floor, cap, and the measured middle.
+// R-THRESHOLD (round-6) / A-5 — 3σ IQR auto-gate with the raw Mar as the
+// FLOOR: nothing may measure below the value the cyan "R" line draws.
 // ---------------------------------------------------------------------------
-TEST_CASE("A-5: auto_gate_from_iqr floors a silent spectrum at the gate floor") {
-    CHECK(auto_gate_from_iqr(0u, DEFAULT_SPECTRUM_MARGIN) == SHAPE_ADAPT_GATE_FLOOR);
-    CHECK(auto_gate_from_iqr(1u, DEFAULT_SPECTRUM_MARGIN) == SHAPE_ADAPT_GATE_FLOOR);
+TEST_CASE("R-6: auto_gate_from_iqr floors a silent spectrum at the raw Mar") {
+    // The R line draws raw Mar, so even 3σ = 0 must not return below it —
+    // the old SHAPE_ADAPT_GATE_FLOOR (8) answer would sit UNDER R at every
+    // Mar > 8 (the "detections below R" class).
+    CHECK(auto_gate_from_iqr(0u, DEFAULT_SPECTRUM_MARGIN) == DEFAULT_SPECTRUM_MARGIN);
+    CHECK(auto_gate_from_iqr(1u, DEFAULT_SPECTRUM_MARGIN) == DEFAULT_SPECTRUM_MARGIN);
+    CHECK(auto_gate_from_iqr(0u, 40u) == 40u);
+    CHECK(auto_gate_from_iqr(1u, 8u) == 8u);
 }
 
-TEST_CASE("A-5: auto_gate_from_iqr never exceeds the RAW user margin") {
-    CHECK(auto_gate_from_iqr(255u, DEFAULT_SPECTRUM_MARGIN) == DEFAULT_SPECTRUM_MARGIN);
-    CHECK(auto_gate_from_iqr(100u, 4u) == 4u);  // user tightened below the floor: Mar wins
+TEST_CASE("R-6: auto_gate_from_iqr never returns below the raw Mar") {
+    // Property sweep over every settings-allowed Mar (5..200) and a wide
+    // IQR range: the returned gate is never weaker than the R threshold.
+    for (uint16_t m = 5; m <= 200u; ++m) {
+        const uint8_t mar = static_cast<uint8_t>(m);
+        for (uint16_t i = 0; i <= 255u; i += 5) {
+            CHECK(auto_gate_from_iqr(static_cast<uint8_t>(i), mar) >= mar);
+        }
+        CHECK(auto_gate_from_iqr(255u, mar) >= mar);  // last unprobed IQR
+    }
+    // Explicit tightening below the boundary still wins VERBATIM (A-5 rule
+    // kept): the returned value IS the threshold there.
+    CHECK(auto_gate_from_iqr(100u, 4u) == 4u);
+    CHECK(auto_gate_from_iqr(255u, 7u) == 7u);
 }
 
-TEST_CASE("A-5: auto_gate_from_iqr measures 3σ in the middle of the range") {
-    // sigma3 = (IQR * 22 + 5) / 10
-    CHECK(auto_gate_from_iqr(4u, 255u) == 9);    // (88 + 5) / 10 = 9
-    CHECK(auto_gate_from_iqr(10u, 255u) == 22);  // (220 + 5) / 10 = 22
+TEST_CASE("R-6: 3σ may exceed the Mar floor (noise adaptivity kept)") {
+    // sigma3 = (IQR * 22 + 5) / 10 — the noise measurement wins when it is
+    // STRICTER than the floor; that gap is what the cyan line shows when
+    // the pair separates (round-6 inverted A-5's cap into this floor).
+    CHECK(auto_gate_from_iqr(10u, 15u) == 22);   // 22 > 15 -> 3σ wins
+    CHECK(auto_gate_from_iqr(4u, 15u) == 15);    // 9 < 15 -> the floor
+    // Saturation BEFORE the uint8 narrowing: sigma3 = 561 at IQR 255 must
+    // clamp to 255 — a bare cast would wrap (561 -> 49) and break the very
+    // floor this function exists to enforce.
+    CHECK(auto_gate_from_iqr(255u, 10u) == 255u);
+    CHECK(auto_gate_from_iqr(255u, 255u) == 255u);
 }
 
 // ---------------------------------------------------------------------------
@@ -537,19 +561,22 @@ TEST_CASE("Gate line: invariant - a marker at or above the bar never lands under
     CHECK(violations == 0);
 }
 
-// -- raw-Mar reference line (round-5, audit B3) ------------------------------
+// -- raw-Mar THRESHOLD line (round-5 B3, real threshold since round-6) ------
 
 TEST_CASE("Raw Mar: suppressed when it lands on the SAME row as the real line") {
-    // Defaults in miniature: Mar 10 vs a gate of 8 both map to row 2 of a
-    // 46-px chart (10*46+128)>>8 == 2, (8*46+128)>>8 == 1 -> pinned to 2).
-    // Two coincident dashes plus two coincident keys are worse information
-    // than one honest line, so the cyan reference stays hidden.
-    CHECK(gate_line_rows(10u, 0u, 46u) == gate_line_rows(8u, 0u, 46u));
-    CHECK_FALSE(gate_raw_line_visible(true, 10u, true, 8u, 0u, 46u));
+    // A floor resolving to the SAME row as the real line carries no separate
+    // information: on a clean spectrum (round-6) gate == Mar 10, and the
+    // near pair 10/12 also maps to row 2 of a 46-px chart
+    // (10*46+128)>>8 == 2, (12*46+128)>>8 == 2). Two coincident dashes
+    // plus two coincident keys are worse information than one honest line,
+    // so the cyan threshold stays hidden.
+    CHECK(gate_line_rows(10u, 0u, 46u) == gate_line_rows(12u, 0u, 46u));
+    CHECK_FALSE(gate_raw_line_visible(true, 10u, true, 10u, 0u, 46u));
+    CHECK_FALSE(gate_raw_line_visible(true, 10u, true, 12u, 0u, 46u));
 
-    // Raising Mar moves it onto its own row: now the gap IS the information
-    // (how much headroom the knob leaves over the real admission bar).
-    CHECK(gate_raw_line_visible(true, 60u, true, 8u, 0u, 46u));
+    // A noise-adaptive gate above the floor lands on its own row: now the
+    // gap IS the information (how much stricter 3σ is than your Mar).
+    CHECK(gate_raw_line_visible(true, 10u, true, 60u, 0u, 46u));
 }
 
 TEST_CASE("Raw Mar: validity rules are the magenta line's own") {
@@ -563,20 +590,23 @@ TEST_CASE("Raw Mar: validity rules are the magenta line's own") {
     CHECK(gate_raw_line_visible(true, 60u, false, 8u, 0u, 46u));
 }
 
-TEST_CASE("Raw Mar: in Sens mode the reference sits at or ABOVE the real line") {
-    // gate = clamp(3σ, 8, Mar) <= Mar, so min(shelf) + Mar >= min(shelf) +
-    // gate by construction (the anchor clamps both sums to 255, which is
-    // monotone and cannot invert the order). The pair therefore never
-    // crosses, and it is drawn exactly when the two bars resolve to different
-    // rows — never a coincident pair, never a hidden distinct one.
+TEST_CASE("Raw Mar: in Sens mode the real line sits at or ABOVE the reference") {
+    // round-6: gate = max(3σ, Mar) >= Mar, so min(shelf) + gate >=
+    // min(shelf) + Mar by construction (the anchor clamps both sums to 255,
+    // which is monotone and cannot invert the order). The cyan line is the
+    // FLOOR: it can never stand above the magenta line, and it is drawn
+    // exactly when the two bars resolve to different rows — never a
+    // coincident pair, never a hidden distinct one. (Round-5 asserted the
+    // OPPOSITE direction, when Mar was a CAP and gate <= Mar.)
     const uint16_t heights[] = {1u, 2u, 5u, 17u, 46u, 64u, 240u};
     const uint8_t shelves[] = {0u, 40u, 120u, 200u, 250u};
-    size_t crossings = 0;
+    size_t violations = 0;
     for (const uint16_t h : heights) {
         for (const uint8_t shelf : shelves) {
             for (uint16_t m = 5; m <= 200u; m += 5) {  // settings: 5..200
                 const uint8_t mar = static_cast<uint8_t>(m);
-                for (uint16_t g = 8; g <= m; ++g) {  // gate <= Mar in Sens
+                for (uint16_t g = m; g <= m + 60u && g <= 255u; ++g) {
+                    // Sens: gate >= Mar (the R floor); noise may push it up
                     const uint8_t gate = static_cast<uint8_t>(g);
                     const uint32_t sum_line =
                         static_cast<uint32_t>(shelf) + gate;
@@ -586,20 +616,20 @@ TEST_CASE("Raw Mar: in Sens mode the reference sits at or ABOVE the real line") 
                         (sum_line > 255u) ? 255u : sum_line);
                     const uint8_t raw_bar = static_cast<uint8_t>(
                         (sum_raw > 255u) ? 255u : sum_raw);
-                    if (raw_bar < line_bar) ++crossings;
+                    if (line_bar < raw_bar) ++violations;  // R floor violated
                     const bool visible =
                         gate_raw_line_visible(true, raw_bar, true, line_bar,
                                               0u, h);
                     if (visible !=
                         (gate_line_rows(raw_bar, 0u, h) !=
                          gate_line_rows(line_bar, 0u, h))) {
-                        ++crossings;
+                        ++violations;
                     }
                 }
             }
         }
     }
-    CHECK(crossings == 0);
+    CHECK(violations == 0);
 }
 
 // ---------------------------------------------------------------------------

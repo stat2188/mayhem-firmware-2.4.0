@@ -307,33 +307,40 @@ inline bool raw_fallback_engages(bool sens_parallel, uint16_t sim_armed,
 }
 
 /**
- * @brief SENS auto-gate core: 3σ from the usable-bin IQR, clamped to
- *        [SHAPE_ADAPT_GATE_FLOOR, raw user margin] (A-5 2026-10).
+ * @brief SENS auto-gate core: 3σ from the usable-bin IQR with the RAW user
+ *        margin as the FLOOR — never below the Mar the cyan "R" line draws
+ *        (R-THRESHOLD, round-6; A-5 2026-10 had made Mar the CAP, which is
+ *        exactly what let the gate sit under R — the "detections below R"
+ *        class the threshold closes).
  * @param iqr p75 − p25 of the usable bins (0 if p75 <= noise floor), as
  *        extracted by the caller from its Step-1 scratch buffer
- * @param base_cap the RAW user spectrum_margin (never the Sens-relaxed
+ * @param mar_floor the RAW user spectrum_margin (never the Sens-relaxed
  *        base — the old Mar − 2 cap collapsed the clamp to [8, 8] at
  *        default Mar 10 and killed the measurement)
- * @return the stored auto gate: 3σ ≈ (IQR×22 + 5)/10 (σ ≈ IQR/1.349 × 3),
- *         capped at the user Mar, floored at SHAPE_ADAPT_GATE_FLOOR unless
- *         the user explicitly tightened below it (Mar wins verbatim).
- * @note SINGLE AUTHOR shared by update_auto_gate() and the host-side A-5
- *       tests (audit: the test mirror of this clamp is gone). Branch
- *       order byte-identical to the inlined original. uint16 holds
- *       255 × 22 + 5 = 5615 — no overflow before the clamp.
+ * @return max(3σ, raw Mar): 3σ ≈ (IQR×22 + 5)/10 (σ ≈ IQR/1.349 × 3),
+ *         never below the user Mar (the R threshold), saturated at 255
+ *         BEFORE the uint8 narrowing; when the user tightened Mar below
+ *         SHAPE_ADAPT_GATE_FLOOR, Mar still wins VERBATIM (A-5 rule kept —
+ *         an explicit tightening is always respected exactly).
+ * @note SINGLE AUTHOR shared by update_auto_gate() and the host-side
+ *       R-threshold tests (audit: the test mirror of this clamp is gone).
+ *       uint16 holds 255 × 22 + 5 = 5615 — the saturation at 255 precedes
+ *       any uint8 narrowing (a bare cast would wrap 561 → 49 and violate
+ *       the very floor this function exists to enforce).
  * Stack: ~6 bytes (uint16 temp). SRAM: 0. Flash: ~48 bytes. No FP.
  */
-inline uint8_t auto_gate_from_iqr(uint8_t iqr, uint8_t base_cap) noexcept {
+inline uint8_t auto_gate_from_iqr(uint8_t iqr, uint8_t mar_floor) noexcept {
     const uint16_t sigma3 = static_cast<uint16_t>(
         (static_cast<uint32_t>(iqr) * SHAPE_ADAPT_SIGMA3_NUM +
          SHAPE_ADAPT_SIGMA3_DEN / 2u) / SHAPE_ADAPT_SIGMA3_DEN);
-    if (sigma3 > base_cap) return base_cap;
-    if (sigma3 < SHAPE_ADAPT_GATE_FLOOR) {
-        return (base_cap < SHAPE_ADAPT_GATE_FLOOR)
-            ? base_cap
-            : SHAPE_ADAPT_GATE_FLOOR;
-    }
-    return static_cast<uint8_t>(sigma3);
+    // Explicit tightening (Mar < FLOOR): Mar wins verbatim, 3σ ignored —
+    // unchanged A-5 rule; the returned value IS the R threshold there.
+    if (mar_floor < SHAPE_ADAPT_GATE_FLOOR) return mar_floor;
+    // Saturate BEFORE the uint8 narrowing (see @note).
+    if (sigma3 > 255u) return 255u;
+    // R THRESHOLD (round-6): never below the user's Mar; 3σ may exceed it —
+    // the noise-adaptive, STRICTER direction survives (SHAPE_ADAPT_* #1).
+    return (sigma3 > mar_floor) ? static_cast<uint8_t>(sigma3) : mar_floor;
 }
 
 // ============================================================================

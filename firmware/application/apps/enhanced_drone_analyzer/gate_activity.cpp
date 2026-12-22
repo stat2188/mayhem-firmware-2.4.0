@@ -93,7 +93,7 @@ constexpr uint8_t VALLEY_PROBE_BINS = 6;
  *             LOOSER: with Sens > 75 and Sens-mode OFF the detector scales
  *             its entry gate UP by (Sens−75)/2 (shape_gate_margin()), and
  *             in Sens mode the detector gates on the noise-adaptive
- *             clamp(3σ, 8, Mar) — a candidate whose margin sits below that
+ *             max(3σ, raw Mar) — a candidate whose margin sits below that
  *             is REJECTED by the detector but would be judged here against
  *             the raw config value. CLOSED (drone_scanner_ui.cpp
  *             build_gate_overlay): overlay.margin_gate is populated from
@@ -103,9 +103,10 @@ constexpr uint8_t VALLEY_PROBE_BINS = 6;
  *             <= 10 it pinned the gate line for every Mar in Sens mode and
  *             judged candidates looser than the detector, audit DE-1) —
  *             falling back to the CACHED last effective gate on mutex
- *             contention (never the raw config value: at the Sens defaults
- *             Mar is a CAP, so raw Mar would judge looser than the
- *             detector), a rare, bounded window in which this mirror can
+ *             contention (never the raw config value: in Sens mode the
+ *             detector gates at max(3σ, raw Mar) >= raw Mar, so raw Mar
+ *             judges looser — never stricter — than the detector), a rare,
+ *             bounded window in which this mirror can
  *             still be one observation stale (documented residual, not
  *             a silent hole). NOTE (round-4): the drawn LINE no longer reads
  *             this value at all — it is anchored per slice, so a contended
@@ -682,9 +683,10 @@ static ShapeGateBit nth_failed_step(uint16_t failed_mask, uint8_t nth) noexcept 
  *  grey = not evaluated) plus the stacked letters of EVERY step that
  *  rejected — and always the reference lines: the grey shelf floor, and (when
  *  line_valid) the magenta dashed Step-3 entry gate keyed with its VALUE
- *  ("mNNN"/"MNNN" per GateMode) at its left end, and (round-5, audit B3, when
+ *  ("mNNN"/"MNNN" per GateMode) at its left end, and (round-5 B3, real
+ *  threshold since round-6, when
  *  raw_line_valid and it lands on a different row) the CYAN dashed raw-Mar
- *  reference keyed "RNNN".
+ *  THRESHOLD keyed "RNNN" — the bar nothing is admitted under.
  *
  *  @param painter   UI painter.
  *  @param verdicts  Array of gate verdicts (from evaluate_candidate_gates).
@@ -713,10 +715,11 @@ static ShapeGateBit nth_failed_step(uint16_t failed_mask, uint8_t nth) noexcept 
  *  @param line_valid false = never measured → no gate line and no key
  *                   are drawn (markers still are): an unknown anchor is
  *                   never guessed.
- *  @param raw_line_bar This band's raw-Mar reference bar (units) — min over
+ *  @param raw_line_bar This band's raw-Mar THRESHOLD bar (units) — min over
  *                   the pass of (slice p25 + offset + the RAW config Mar),
- *                   i.e. where the user's Mar knob WOULD put the admission
- *                   bar (round-5, audit B3). Drawn cyan, see rule 4.
+ *                   i.e. the bar nothing may be admitted under (round-5 B3,
+ *                   a REAL threshold since round-6: the detector's gate is
+ *                   floored at this Mar). Drawn cyan, see rule 4.
  *  @param raw_line_gate The raw Mar that produced raw_line_bar — the value
  *                   the "RNNN" key reads back.
  *  @param raw_line_valid false = never measured → no cyan line and no "RNNN"
@@ -862,8 +865,9 @@ void render_gate_activity(
     //      click; without a number the setting is provably invisible for
     //      every click that does not cross a row boundary (audit DE-3). The
     //      key's CASE carries the mode: 'm' = the gate is the per-frame
-    //      noise measurement and Mar only CAPS it (Sens ON, the shipped
-    //      default), 'M' = Mar IS the gate — so a stuck "m008" while the
+    //      noise measurement FLOORED at the raw Mar (Sens ON, the shipped
+    //      default; round-6 — Mar is the floor, no longer a cap), 'M' = Mar
+    //      IS the gate — so a stuck "m008" while the
     //      user raises Mar reads as "the measurement, not the knob, sets the
     //      gate" instead of "broken".
     // The key's BOX is computed together with the gate line, drawn right
@@ -880,8 +884,8 @@ void render_gate_activity(
     // Pass B must dodge EVERY one of them (the key used to be a single 5x8
     // cell; with the readback it is up to 4 cells wide). Stack: 1 byte.
     uint8_t m_key_glyphs = 0;
-    // ---- RAW-MAR reference line (cyan, dashed 1-on/3-off, keyed "RNNN") ----
-    // round-5 / audit B3. Declared here, drawn below the magenta block, and
+    // ---- RAW-MAR threshold line (cyan, dashed 1-on/3-off, keyed "RNNN") ----
+    // round-5 B3 / a REAL threshold since round-6. Declared here, drawn below the magenta block, and
     // dodged by Pass B exactly like the magenta key. Stack: 4 + 4 + 1 B.
     const bool r_key_on = gate_raw_line_visible(raw_line_valid, raw_line_bar,
                                                 line_valid, line_bar,
@@ -951,18 +955,21 @@ void render_gate_activity(
         }
     }
 
-    // ---- RAW-MAR reference line (round-5, audit B3) ------------------------
-    //  (4) WHAT YOUR KNOB SAYS vs WHAT THE DETECTOR DID. The cyan line sits
+    // ---- RAW-MAR threshold line (round-5 B3, real since round-6) -----------
+    //  (4) YOUR THRESHOLD vs WHAT THE DETECTOR DID. The cyan line sits
     //      at `raw_line_bar` = min over the pass of (slice p25 +
     //      sweep_shelf_offset + the RAW config spectrum_margin) — the bar the
-    //      admission test would use if the gate were your Mar verbatim. In
-    //      Sens mode (the shipped default) Mar is only a CAP:
-    //      gate = clamp(3σ, 8, Mar) <= Mar, so cyan is at or ABOVE the
-    //      magenta line and the gap between them is exactly the headroom Mar
-    //      leaves over the real admission bar — the number a user turning the
-    //      Mar encoder is actually asking about. In fixed mode (Mar IS the
-    //      gate) the two coincide and the cyan line is SUPPRESSED
-    //      (gate_raw_line_visible), because two coincident dashed lines with
+    //      admission test can never sit under: since round-6 the Sens gate is
+    //      FLOORED at this Mar — gate = max(3σ, Mar) >= Mar — so cyan sits at
+    //      or BELOW the magenta line, and NOTHING (peaks, tracks, TBD
+    //      confirmations) is ever admitted below it. When the noise
+    //      measurement pushes the real gate above the floor the pair
+    //      separates and the gap shows how much STRICTER the adaptive gate
+    //      is than the Mar you set (round-5 read this gap as "headroom",
+    //      when Mar was a CAP and detections between the lines were legal).
+    //      On a clean spectrum (gate = Mar) the two coincide and the cyan
+    //      line is SUPPRESSED (gate_raw_line_visible), because two
+    //      coincident dashed lines with
     //      two coincident keys are strictly worse information than one.
     //      Anchor, validity and row mapping are the magenta line's own: the
     //      same GateLineAnchor accumulator, the same "unknown ⇒ no line"

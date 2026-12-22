@@ -398,13 +398,14 @@ void DroneScannerUI::register_handlers() noexcept {
                                         dwin.gate_line,
                                         d_nf_shelf,
                                         this->scanner_ptr_->shape_gate_display_try());
-                                    // RAW-MAR REFERENCE (round-5, B3): same
-                                    // shelf, raw config Mar — the drained
-                                    // frames must feed the cyan line too, or
-                                    // the pair would be folded from two
-                                    // different frame sets and the gap
-                                    // between the lines would be an artefact
-                                    // of which frames were drained.
+                                    // RAW-MAR THRESHOLD (round-5 B3, real
+                                    // since round-6): same shelf, raw config
+                                    // Mar — the drained frames must feed the
+                                    // cyan line too, or the pair would be
+                                    // folded from two different frame sets
+                                    // and the gap between the lines would be
+                                    // an artefact of which frames were
+                                    // drained.
                                     gate_line_anchor_observe(
                                         dwin.gate_line_raw,
                                         d_nf_shelf,
@@ -2350,9 +2351,9 @@ GateOverlay DroneScannerUI::build_gate_overlay() noexcept {
     // shape_gate_display_try() is byte-identical to shape_gate_margin().
     //
     // CONTENTION FALLBACK (round-3): on a contended read use the CACHED last
-    // effective gate, never the raw config value — at the Sens defaults Mar
-    // is a CAP (gate = clamp(3σ, 8, Mar)), so raw Mar would be far above the
-    // detector's real admission bar. ROUND-4: this value is now used ONLY to
+    // effective gate, never the raw config value — in Sens mode the real
+    // gate is max(3σ, Mar) >= raw Mar, so raw Mar would judge the candidate
+    // LOOSER (never stricter) than the detector's real admission bar. ROUND-4: this value is now used ONLY to
     // judge Step 3 in evaluate_candidate_gates; the drawn line takes its
     // altitude from the per-slice anchor (SweepWindow::gate_line), so a
     // contended read at push time can no longer move it. A cold cache (no
@@ -2366,8 +2367,9 @@ GateOverlay DroneScannerUI::build_gate_overlay() noexcept {
         margin_gate = last_effective_gate_;
     }
     limits.margin_gate     = margin_gate;
-    // Key case: Adaptive while the gate is the noise measurement (Sens ON,
-    // the shipped default — Mar only CAPS it), Fixed when Mar IS the gate.
+    // Key case: Adaptive while the gate is the noise measurement FLOORED at
+    // raw Mar (Sens ON, the shipped default; round-6), Fixed when Mar IS
+    // the gate.
     // Read from the same config mirror the fallback above uses; 1 byte, no
     // lock (g_workspace_cfg is written on this same UI thread on commit).
     limits.gate_mode       = g_workspace_cfg.sensitive_mode
@@ -2492,15 +2494,18 @@ void DroneScannerUI::evaluate_gate_verdicts(
     // shelf + 0 is a bar no frame was judged against. Reset to invalid in
     // SweepWindow::reset() at pass start. Stack: 0 B.
     gate_line_anchor_observe(win.gate_line, shelf, limits.margin_gate);
-    // RAW-MAR REFERENCE ANCHOR (round-5, audit B3): the SAME shelf with the
-    // raw config spectrum_margin in place of the per-frame gate, i.e.
-    // min(shelf) + Mar — where the admission bar would sit if your Mar knob
-    // were applied verbatim. Observed here (and in the drain path below)
-    // rather than computed at push time from a stored min(shelf), so both
-    // reference lines are folded from the IDENTICAL set of frames and stay
-    // comparable row-for-row. Mar comes from the config mirror, not from the
-    // scanner: it is a user setting, never contended, and 0 (unset) is
-    // dropped by the helper exactly as an unknown gate is. Stack: 0 B.
+    // RAW-MAR THRESHOLD ANCHOR (round-5 B3, a REAL threshold since
+    // round-6): the SAME shelf with the raw config spectrum_margin in place
+    // of the per-frame gate, i.e. min(shelf) + Mar — the cyan R line. The
+    // detector's gate is FLOORED at this Mar (auto_gate_from_iqr +
+    // shape_gate_core), so this anchor is not a reference any more: no
+    // admission bar and no track it produces can sit below it. Observed
+    // here (and in the drain path below) rather than computed at push time
+    // from a stored min(shelf), so both lines are folded from the
+    // IDENTICAL set of frames and stay comparable row-for-row. Mar comes
+    // from the config mirror, not from the scanner: it is a user setting,
+    // never contended, and 0 (unset) is dropped by the helper exactly as
+    // an unknown gate is. Stack: 0 B.
     gate_line_anchor_observe(win.gate_line_raw, shelf,
                              g_workspace_cfg.spectrum_margin);
 
@@ -2805,7 +2810,7 @@ void DroneScannerUI::SweepWindow::reset() noexcept {
     // Cleared here — reset() is the ONE pass-start choke point.
     gate_verdict_count = 0;
     // Pass-start choke point for the gate-LINE anchors as well (both of
-    // them: the magenta admission bar and the round-5 raw-Mar reference): the
+    // them: the magenta admission bar and the round-5 raw-Mar THRESHOLD): the
     // MIN admission bar must re-accumulate from THIS pass's slices, or a
     // stale (possibly lower) bar from an old pass would draw a line below the
     // current frames' admission bar and claim rejections that never happened.

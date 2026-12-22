@@ -464,8 +464,9 @@ Sweep Chart Legend (gate-activity overlay — render_gate_activity()):
     magenta dash  Step-3 entry gate — the band's PASS-MINIMUM ADMISSION BAR
                   (line_bar, placed on the bars' display scale), dashed
                   2-on/2-off, keyed with its VALUE at its left end — "mNNN"
-                  while the gate is noise-adaptive (Sens ON: the measurement,
-                  capped by Mar, sets it) or "MNNN" when Mar IS the gate —
+                  while the gate is noise-adaptive (Sens ON: the per-frame
+                  measurement, FLOORED at raw Mar since round-6, sets it)
+                  or "MNNN" when Mar IS the gate —
                   drawn only when this band's admission bar was measured this
                   pass with a KNOWN gate (line_valid — an unknown anchor
                   draws NO line rather than a guessed one). Altitude =
@@ -506,28 +507,30 @@ Sweep Chart Legend (gate-activity overlay — render_gate_activity()):
                   key and the reject letters use a transparent background,
                   so the line draws over the picture without eating it.
 
-    cyan dash     RAW-MAR REFERENCE (round-5, audit B3) — where the Step-3
-                  admission bar WOULD sit if your Mar knob were applied
-                  verbatim: line_bar_raw = MIN over the pass of (slice p25 +
+    cyan dash     RAW-Mar THRESHOLD (round-5 B3, a REAL threshold since
+                  round-6) — the Step-3 admission bar can never sit under
+                  it: line_bar_raw = MIN over the pass of (slice p25 +
                   shelf offset + the RAW config spectrum_margin), dashed
                   1-on/3-off (the magenta line is 2-on/2-off) and keyed with
-                  its VALUE, "RNNN", at its left end. In Sens mode (the
-                  shipped default) Mar is only a CAP —
-                  gate = clamp(3σ, 8, Mar) <= Mar — so cyan sits at or ABOVE
-                  the magenta line and the GAP between them is the headroom
-                  your Mar knob leaves over what the detector actually
-                  admits: the number you are asking about when you turn the
-                  encoder, which the magenta line alone cannot show (it only
-                  ever showed what the detector did — its key "mNNN" vs the
-                  cyan "RNNN"). In fixed mode (Mar IS the gate) the two
-                  coincide and the cyan line is SUPPRESSED
-                  (gate_raw_line_visible()): two coincident dashed lines
-                  with two coincident keys are strictly worse information
-                  than one honest line — and the test is done in ROWS, not
+                  its VALUE, "RNNN", at its left end. Since round-6 the Sens
+                  gate is FLOORED at this value —
+                  gate = max(3σ, Mar) >= Mar — so cyan sits at or BELOW the
+                  magenta line: it is your THRESHOLD, and NOTHING (peaks,
+                  tracks, TBD confirmations) is ever admitted below it. When
+                  the noise measurement pushes the real gate ABOVE your Mar
+                  the pair separates and the gap shows how much STRICTER the
+                  adaptive gate is than the floor you set — the opposite of
+                  the round-5 "headroom" reading, where Mar was a CAP and
+                  detections between the lines were legal. On a clean
+                  spectrum (gate = Mar) the two coincide and the cyan line
+                  is SUPPRESSED (gate_raw_line_visible()): two coincident
+                  dashed lines with two coincident keys are strictly worse
+                  information than one honest line at your threshold — and
+                  the test is done in ROWS, not
                   units, because rows are what the user sees. Drawn only when
                   this band's raw anchor was measured this pass
                   (line_valid_raw, an INDEPENDENT bit: an unknown admission
-                  bar must not hide the one reference we do know). Same
+                  bar must not hide the one line we do know). Same
                   machinery as the magenta line — the same GateLineAnchor
                   accumulator folded from the SAME frames (live slices and
                   the drained ones), the same "unknown ⇒ no line" rule, the
@@ -1053,15 +1056,20 @@ below matches the scanner.cpp comments 1:1 (DB executes 13→15, sweep
       normal mode, Sens <= 75: gate = spectrum_margin (default 10 ≈ 2 dB)
       normal mode, Sens > 75:  gate = spectrum_margin + (Sens-75)/2
                                (fresh default Sens=85 → gate = 15)
-      Sensitive ("Sens") mode: gate = clamp(3σ_IQR, 8, spectrum_margin)
+      Sensitive ("Sens") mode: gate = max(3σ_IQR, spectrum_margin)
                                — NOISE-ADAPTIVE (SHAPE_ADAPT_*): 3σ of the
-                               usable-bin IQR measured per frame; opens in
-                               clean noise (floor 8 = 1.6 dB), capped by
-                               the RAW Mar so it is never STRICTER than the
-                               user asked (±5..10 on Mar cannot cliff-kill;
-                               A-5: old cap Mar−2 collapsed the clamp to
-                               [8,8] at the default Mar 10 — the 3σ
-                               measurement was dead at defaults)
+                               usable-bin IQR measured per frame, FLOORED at
+                               the RAW Mar (round-6 R-THRESHOLD: the cyan
+                               "R" line's value — nothing is ever admitted
+                               below it). Clean noise → gate = Mar exactly;
+                               noisy → 3σ rises above Mar with no cap (the
+                               gate may be STRICTER than asked — the gap
+                               the R line shows when drawn). Mar < 8 is an
+                               explicit tightening and still wins verbatim
+                               (A-5; round-6 inverted the old CAP: capping
+                               at Mar let the gate sit under R, and the
+                               older Mar−2 cap collapsed the clamp to
+                               [8,8] at the default Mar 10)
     → Rejects sub-CFAR noise spikes
 
   Step 4: Width Measurement (walk — MEASURES, never rejects)
@@ -1500,10 +1508,13 @@ default OFF; with it OFF every gate below runs at ANY signal strength):
 
 Sensitive ("Sens") Mode — ADAPTIVE shape (self-tuning, SHAPE_ADAPT_*):
   When ON the shape chain NEVER skips a step — instead:
-  1) the Step-3 gate becomes noise-adaptive: clamp(3σ_IQR, 8, Mar)
-     (opens in clean noise, capped by the RAW user value — Sens is never
-     stricter than the user asked; A-5: the old Mar−2 cap collapsed the
-     clamp to [8,8] at the default Mar 10 and killed the measurement);
+  1) the Step-3 gate becomes noise-adaptive: max(3σ_IQR, raw Mar)
+     (the RAW user value is the FLOOR — round-6 R-THRESHOLD: nothing is
+     ever admitted below the cyan "R" line; clean noise → gate = Mar
+     exactly, noise → 3σ rises above Mar with no cap, so Sens may be
+     STRICTER than asked. A-5 had Mar as the CAP, which let the gate sit
+     under R; the older Mar−2 cap collapsed the clamp to [8,8] at the
+     default Mar 10 and killed the measurement);
   2) Steps 5-12 ease their thresholds with the stringency weight
      w = min(100, (margin − gate)·100/20) and quadratic w² easing:
        Sharp → 100 + (user−100)·w²/10000, Ratio → user·w²/10000,
@@ -2195,6 +2206,28 @@ WiFi — ШИРОКОПОЛОСНЫЙ сигнал (20-40+ МГц), а окно 
              gate/3 floor, hysteresis trim, degenerate bounds, wall-bridge
              both-walls/DC-gap/one-edge/clip-floor, earliest-slot merge),
              cppcheck 0 errors, firmware build warning-free)
+  Updated:   2026-12-22 (round-6 "the R line is a REAL threshold": the cyan
+             "R" line (COLOR_GATE_RAW, round-5) stopped being a reference
+             and became an enforced FLOOR — in Sens mode the Step-3 gate is
+             now gate = max(3σ_IQR, raw Mar) >= raw Mar
+             (auto_gate_from_iqr: the A-5 CAP inverted into a floor;
+             shape_gate_core additionally floors the first-frame
+             placeholder base Mar−2 at the raw Mar, so EVERY gate read —
+             detector, magenta line mirror, collection gate, TBD floor,
+             drain subset — sits at or above R; Mar < 8 keeps "Mar wins
+             verbatim"). Nothing (peak, track, TBD vote) can be admitted
+             below the cyan line. Clean spectrum → gate = Mar exactly
+             (the pair coincides and the cyan line is suppressed); noisy →
+             3σ rises above Mar with NO cap and the gap now reads
+             "how much STRICTER the adaptive gate is than your floor" —
+             the OPPOSITE of round-5's "headroom" reading, where Mar was a
+             CAP and detections between the lines were legal. The magenta
+             line is unchanged in role (the pass-minimum admission bar the
+             detector actually used) and can no longer sit below R.
+             Host tests: A-5 cases rewritten as R-6 (silent spectrum →
+             Mar; saturation before the uint8 narrowing) + a property
+             sweep gate >= Mar over Mar 5..200 x IQR 0..255 + the Sens
+             no-crossing sweep flipped to line_bar >= raw_bar)
   Updated:   2026-12-19 (round-5 "your Mar knob vs the detector" (audit B3):
              a SECOND, CYAN dashed reference line (COLOR_GATE_RAW) keyed
              "RNNN", at min over the pass of (slice p25 + shelf offset +

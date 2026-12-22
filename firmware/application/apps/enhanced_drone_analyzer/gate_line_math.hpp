@@ -59,12 +59,20 @@
  * ROUND-5 (audit B3) adds a SECOND reference built from the very same anchor
  * with the CONFIG Mar in place of the per-frame gate:
  *   raw line = min_k(shelf_k + Mar)  =  min_k(shelf_k) + Mar
- * In Sens mode (the shipped default) Mar is only a CAP — the real gate is
- * clamp(3σ, 8, Mar) <= Mar — so the raw line sits at or ABOVE the real line
- * and the gap between them is literally "how much headroom your Mar knob
- * leaves over what the detector actually admits". The renderer draws it only
- * when it lands on a different ROW (gate_raw_line_visible()), so the default
- * settings still show exactly one honest line instead of two coincident ones.
+ * ROUND-6 (R-THRESHOLD) turns that reference into a REAL THRESHOLD: the
+ * Sens gate is FLOORED at the raw Mar —
+ *   gate = max(3σ, Mar) >= Mar   (auto_gate_from_iqr + the shape_gate_core
+ *                                 floor; Mar < SHAPE_ADAPT_GATE_FLOOR still
+ *                                 wins verbatim) —
+ * so the raw line sits at or BELOW the real line: it is the bar no frame is
+ * ever judged under, and the gap between the pair (drawn only when the noise
+ * measurement pushes the real gate above the floor) is how much STRICTER the
+ * adaptive gate is than your Mar — the opposite of the round-5 "headroom"
+ * reading, where Mar was a CAP and detections between the lines were legal.
+ * The renderer draws the cyan line only when it lands on a different ROW
+ * (gate_raw_line_visible()), so a clean spectrum (gate == Mar, the two
+ * coincide) still shows exactly one honest line at the threshold instead of
+ * two coincident ones.
  */
 
 #include <cstdint>
@@ -193,7 +201,8 @@ inline void gate_line_anchor_observe(GateLineAnchor& anchor,
 }
 
 /**
- * @brief Is the SECOND (raw-Mar reference) line worth drawing? (round-5, B3)
+ * @brief Is the SECOND (raw-Mar THRESHOLD) line worth drawing? (round-5 B3,
+ *        a REAL threshold since round-6)
  *
  * @param raw_valid  The raw-Mar anchor was measured this pass
  *                   (gate_line_anchor_observe with the CONFIG Mar).
@@ -206,10 +215,11 @@ inline void gate_line_anchor_observe(GateLineAnchor& anchor,
  *         line does not already show.
  *
  * @note The line is suppressed when it would land on the SAME ROW as the real
- *       line: at the shipped defaults (Mar 10, gate = clamp(3σ, 8, 10)) the
- *       two bars differ by at most 2 units, a fraction of a row on every chart
- *       height — two coincident dashes plus two coincident keys are strictly
- *       worse information than one honest line. The test is done in ROWS and
+ *       line: on a clean spectrum at the shipped defaults (Mar 10,
+ *       gate = max(3σ, 10) = 10) the two bars are EQUAL, and a near pair
+ *       (within ~2 units) is a fraction of a row on every chart height —
+ *       two coincident dashes plus two coincident keys are strictly worse
+ *       information than one honest line. The test is done in ROWS and
  *       not in units because rows are what the user sees;
  *       gate_overlay_rows() is the shared monotone mapping, so "same row"
  *       here means "indistinguishable on screen".

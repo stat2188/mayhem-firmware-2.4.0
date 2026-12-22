@@ -2158,8 +2158,10 @@ uint8_t DroneScanner::shape_gate_core(bool apply_prefilter_cap) const noexcept {
     //
     // BASE = effective_spectrum_margin(): Sens mode relaxes the user Mar by
     // 2 (floor 1) as the PRE-MEASUREMENT fallback only; the noise-adaptive
-    // gate itself caps at the RAW Mar (A-5 contract). No lock inside — see
-    // the @pre: this core must never take the non-recursive fast mutex.
+    // gate itself is FLOORED at the RAW Mar (R-THRESHOLD, round-6 — A-5 had
+    // it capped there, which let the gate sit under the cyan R line). No
+    // lock inside — see the @pre: this core must never take the
+    // non-recursive fast mutex.
     const uint8_t base = effective_spectrum_margin();
 
     if (config_.sensitive_mode) {
@@ -2171,15 +2173,27 @@ uint8_t DroneScanner::shape_gate_core(bool apply_prefilter_cap) const noexcept {
         // shape_gate_margin() always did.
         const uint8_t gate = (auto_gate_ != 0) ? auto_gate_ : base;
 
+        // R THRESHOLD FLOOR (round-6): NOTHING is ever admitted below the
+        // raw user Mar the cyan "R" line draws. auto_gate_from_iqr() already
+        // returns >= Mar, so this binds only the first-frame placeholder
+        // (sentinel 0 → base = Mar − 2) and any future formula change —
+        // belt and braces for the chart's promise "no detection below R" at
+        // its SINGLE choke point (every Step-3 consumer — detector, UI
+        // mirror/line, collection gate, TBD floor — reads this core).
+        // Mar == 0 (unset config, never a valid settings value) keeps the
+        // fail-open base: there is no R line without a Mar either.
+        const uint8_t mar = config_.spectrum_margin;
+        const uint8_t floored = (mar != 0u && gate < mar) ? mar : gate;
+
         // PREFILTER CAP (audit D-PRE-GATE) — SCOPE: the UI-drain prefilter
         // ONLY, whose rule is "keep the frame when (peak - min_bin) >=
         // returned/2". See constants.hpp SHAPE_ADAPT_PREFILTER_CAP for the
         // subset proof. It must never reach a consumer whose job is to
         // MIRROR the detector (the display line / the Step-3 verdict): that
         // mirror would then judge <= 10 while the detector cuts at
-        // clamp(3s, 8, Mar) — false greens and a frozen line (audit DE-1).
-        if (!apply_prefilter_cap) return gate;
-        return (gate > SHAPE_ADAPT_PREFILTER_CAP) ? SHAPE_ADAPT_PREFILTER_CAP : gate;
+        // max(3s, Mar) — false greens and a frozen line (audit DE-1).
+        if (!apply_prefilter_cap) return floored;
+        return (floored > SHAPE_ADAPT_PREFILTER_CAP) ? SHAPE_ADAPT_PREFILTER_CAP : floored;
     }
 
     // Normal mode: scale the base up while the RSSI gate is wide open
@@ -3015,6 +3029,11 @@ uint8_t DroneScanner::effective_spectrum_margin() const noexcept {
     // The FULL Step 3 gate — including the high-sensitivity scaling — is
     // shape_gate_margin(); apply_shape_filters Step 3, both candidate gates,
     // and the TBD width anchor all consume the full gate from there.
+    // ROUND-6 (R-threshold): the Sens result (Mar − 2) is a PRE-FLOOR
+    // value only — shape_gate_core() floors it back at the raw Mar, so the
+    // −2 relaxation is never observable (it survives solely as the
+    // first-frame placeholder before auto_gate_ exists). The normal-mode
+    // branch (raw Mar + rssi_sens/2) was already >= Mar.
     if (config_.sensitive_mode) {
         return (config_.spectrum_margin > 2)
             ? static_cast<uint8_t>(config_.spectrum_margin - 2)
@@ -3038,8 +3057,9 @@ uint8_t DroneScanner::shape_gate_margin() const noexcept {
     // open there, so the shape gate scales UP +1 unit per 2 sensitivity
     // points); sensitive mode opts out of scaling by design. In Sens mode
     // the returned value is the per-frame noise measurement
-    // clamp(3σ_IQR, SHAPE_ADAPT_GATE_FLOOR, raw Mar), or the relaxed user
-    // base while auto_gate_ == 0 (first frame / chain off).
+    // max(3σ_IQR, raw Mar) (R-THRESHOLD floor, round-6), or the user base
+    // FLOORED at raw Mar while auto_gate_ == 0 (first frame / chain off) —
+    // never below the Mar the cyan R line draws.
     return shape_gate_core(false);
 }
 
@@ -3050,18 +3070,17 @@ void DroneScanner::update_auto_gate(
 ) noexcept {
     // SENS ADAPTIVE GATE measurement (constants.hpp SHAPE_ADAPT_* contract #1):
     // estimate σ from the usable-bin IQR (p75 − p25; σ ≈ IQR/1.349) and
-    // store the 3σ gate clamped to [SHAPE_ADAPT_GATE_FLOOR, raw user Mar]:
-    //   clean spectrum → 3σ under the floor → floor (2 dB ≈ 5σ at σ ≈ 2 —
-    //                      a single-bin noise excursion reaches it with
-    //                      p ≈ 3e-7, so the opened gate stays quiet);
-    //   noisy spectrum → 3σ rises but the RAW user Mar CAPS it, so Sens
-    //                      mode is never stricter than the user asked
-    //                      (A-5: the old cap, effective_spectrum_margin()
-    //                      = Mar − 2, collapsed the clamp to the single
-    //                      point [8, 8] at the default Mar 10 and killed
-    //                      the measurement — see the A-5 note below);
-    //   Mar < floor (user tightened below 8) → Mar wins — explicit
-    //                      tightening is always respected.
+    // store max(3σ, raw user Mar) — the R THRESHOLD (round-6):
+    //   clean spectrum → 3σ under the raw Mar → gate = Mar (the cyan "R"
+    //                      line's own value: nothing is admitted below R);
+    //   noisy spectrum → 3σ rises ABOVE the Mar floor — the gate may be
+    //                      STRICTER than the user asked (this is the gap
+    //                      the cyan line shows when it is drawn), but never
+    //                      weaker (A-5 had Mar as the CAP here, which let
+    //                      the gate sit under R — the "detections below R"
+    //                      class this floor closes);
+    //   Mar < floor (user tightened below 8) → Mar wins verbatim — explicit
+    //                      tightening is always respected (A-5 rule kept).
     // CELL SOURCE (P0/O3): the caller passes its Step-1 scratch buffer —
     // the SAME usable-bin cell set select_shape_floors() consumed, already
     // permuted by that quickselect. Quickselect partitions in place but
@@ -3090,24 +3109,23 @@ void DroneScanner::update_auto_gate(
         ? static_cast<uint8_t>(p75 - noise_floor)
         : static_cast<uint8_t>(0);
     // 3σ ≈ IQR × 3/1.349 ≈ IQR × 2.22 → (IQR × 22 + 5) / 10 (round-half),
-    // then the A-5 CAP = RAW user Mar (2026-10): capping at
-    // effective_spectrum_margin() (Mar − 2 in Sens) collapsed the clamp to
-    // the single point [8, 8] at the default Mar 10 — FLOOR == Mar − 2 — so
-    // the 3σ measurement was DEAD at defaults: the gate sat constant at 8 in
-    // both clean and noisy spectra and SHAPE_ADAPT_* contract #1 ("the gate
-    // follows the noise") could never fire. The raw Mar widens the clamp to
-    // [FLOOR, Mar]: it OPENs to the Sens-relaxed floor in clean noise (the
-    // first-frame fallback base stays Mar − 2, so a clean frame's measured
-    // gate is never STRICTER than the placeholder), tracks 3σ upward in
-    // noise, and is capped at exactly what the user asked — never stricter
-    // than the user asked, and never stricter than Sens OFF (whose gate is
-    // Mar + rssi_sens/2 ≥ Mar). Explicit tightening (Mar < FLOOR) still
-    // wins verbatim.
-    // SINGLE AUTHOR: the formula + clamp live in shape_gate_logic.hpp
-    // auto_gate_from_iqr() — this call and the host-side A-5 tests consume
-    // the same body (the test's mirror of this clamp was deleted, audit F4
-    // pattern). uint16 holds 255 × 22 + 5 = 5615 — no overflow; the value
-    // is clamped BEFORE any uint8 narrowing.
+    // then the R-THRESHOLD floor = RAW user Mar (round-6 — the INVERSE of
+    // the A-5 CAP of 2026-10: capping at effective_spectrum_margin()
+    // (Mar − 2 in Sens) had collapsed the clamp to the single point
+    // [8, 8] at the default Mar 10 — FLOOR == Mar − 2 — so the 3σ
+    // measurement was DEAD at defaults; keeping Mar as the cap also let
+    // the gate sit UNDER the cyan R line, i.e. below the user's own
+    // threshold — the "detections below R" class). The raw Mar now FLOORS
+    // the measurement: a clean frame returns exactly Mar (the R line's own
+    // value, never below it), a noisy frame tracks 3σ upward with NO cap
+    // (the gate may be STRICTER than Sens OFF's Mar + rssi_sens/2 — that
+    // direction is contract #1's anti-false-positive half, not a violation
+    // of it), and explicit tightening (Mar < FLOOR) still wins verbatim.
+    // SINGLE AUTHOR: the formula + floor live in shape_gate_logic.hpp
+    // auto_gate_from_iqr() — this call and the host-side R-threshold tests
+    // consume the same body (the test's mirror of this clamp was deleted,
+    // audit F4 pattern). uint16 holds 255 × 22 + 5 = 5615 — no overflow;
+    // the value saturates at 255 BEFORE any uint8 narrowing.
     auto_gate_ = auto_gate_from_iqr(iqr, config_.spectrum_margin);
 }
 
@@ -3214,8 +3232,9 @@ bool DroneScanner::apply_shape_filters(
 
     // Step 3: Peak must be significantly above noise floor
     // Gate value is the SINGLE-SNAPSHOT taken above (shape_gate_margin() —
-    // the single source of truth combining the sensitive-mode relaxation
-    // (Mar-2, via effective_spectrum_margin()) with the high-sensitivity
+    // the single source of truth combining the sensitive-mode BASE
+    // (effective_spectrum_margin, Mar−2, FLOORED back at the raw Mar by
+    // shape_gate_core — round-6 R-threshold) with the high-sensitivity
     // scaling below; snapshotted once so Step 6c cannot observe a different
     // value — dependency audit D3).
     // The SAME full gate is applied by the sweep fixed-threshold candidate
@@ -3227,9 +3246,10 @@ bool DroneScanner::apply_shape_filters(
     // At sens=75: gate = spectrum_margin (no change).
     // At sens=87 (rssi_sens=12): gate = spectrum_margin + 6.
     // In sensitive mode the scaling is NOT applied — and the gate itself is
-    // the NOISE-ADAPTIVE measurement (auto_gate_, SHAPE_ADAPT_*): the user
-    // explicitly opts for maximum weak-signal sensitivity, and the scaling
-    // would partially cancel the relaxation.
+    // the NOISE-ADAPTIVE measurement (auto_gate_, SHAPE_ADAPT_*) FLOORED at
+    // the raw Mar (R-THRESHOLD, round-6: nothing is admitted below the
+    // cyan R line): the user explicitly opts for maximum weak-signal
+    // sensitivity, and the scaling would partially cancel the relaxation.
     const uint8_t effective_margin = gate_snapshot;
     if (peak_margin < effective_margin) return false;
 
@@ -5124,8 +5144,9 @@ void DroneScanner::process_spectrum_sweep(
     // Step 4 width threshold.
     // Default margin=10 (~2 dB above noise; 5 units ≈ 1 dB — see
     // DEFAULT_SPECTRUM_MARGIN); SENS mode: the NOISE-ADAPTIVE
-    // gate clamp(3σ_IQR, 8, Mar) measured in update_auto_gate() below
-    // (SHAPE_ADAPT_*; A-5: cap = raw Mar), never stricter than Mar.
+    // gate max(3σ_IQR, raw Mar) measured in update_auto_gate() below
+    // (SHAPE_ADAPT_*; round-6: raw Mar is the FLOOR — never weaker than
+    // the cyan R line; noise may push it above Mar).
     // RSSI-ONLY EXCEPTION (audit M2): with spectrum_detection_enabled OFF
     // the margin is shape-domain — sweep_fast_prefilter bypasses it
     // (!shape_detect_on ⇒ true) and the DB path applies a pure RSSI gate —

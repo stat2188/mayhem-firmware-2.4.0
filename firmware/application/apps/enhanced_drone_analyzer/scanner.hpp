@@ -171,11 +171,13 @@ struct ScanConfig {
     // Sensitive ("Sens") mode — ADAPTIVE shape: the chain keeps RUNNING,
     // its thresholds self-tune to the observed SNR (constants.hpp
     // SHAPE_ADAPT_* contract). When ON (default):
-    //   - the Step-3 gate becomes noise-adaptive: clamp(3σ_IQR, 8,
-    //     spectrum_margin) — opens in clean noise, capped by the raw user
-    //     value so Sens is never STRICTER than asked (±5..10 on "Mar"
-    //     cannot cliff-kill a marginal target; A-5: the old Mar−2 cap
-    //     collapsed the clamp to [8, 8] at the default Mar 10);
+    //   - the Step-3 gate becomes noise-adaptive: max(3σ_IQR,
+    //     spectrum_margin) — the raw user value is the FLOOR (round-6
+    //     R-threshold: nothing is admitted below the cyan R line). Clean
+    //     noise → gate = Mar exactly; noise → 3σ rises above Mar with no
+    //     cap, so Sens may be STRICTER than asked (A-5 had Mar as the CAP,
+    //     which let the gate sit under R; the older Mar−2 cap collapsed the
+    //     clamp to [8, 8] at the default Mar 10);
     //   - Steps 5-12 are NEVER skipped — each threshold eases with the
     //     weight w (peak distance above the gate, quadratic w² easing):
     //     marginal peaks are judged gently, strong peaks (gate + 4 dB) by
@@ -1510,8 +1512,10 @@ public:
      *   0 means "contention" exclusively — the core can never return 0 for
      *   a valid config (settings clamp keeps spectrum_margin >= 5), so the
      *   caller's fallback is unambiguous: it uses its CACHED last effective
-     *   gate (round-3 — never the raw config value, which at Sens defaults
-     *   is a CAP far above the detector's real gate), and only a cold cache
+     *   gate (round-3 — never the raw config value, which in Sens mode
+     *   sits AT the detector's real gate at best (round-6: gate = max(3σ,
+     *   Mar) >= raw Mar) and can judge candidates LOOSER than the
+     *   detector when 3σ pushed it above Mar), and only a cold cache
      *   yields 0 = no line drawn.
      * @note Stack: ~8 B. No heap, no FP, no blocking.
      */
@@ -2461,10 +2465,12 @@ private:
      * @note Single source of truth for the sensitive-mode BASE margin. In
      *       Sens mode this value is the PRE-MEASUREMENT fallback while
      *       no auto_gate_ exists yet (first frame / chain disabled); the
-     *       noise-adaptive gate itself (update_auto_gate) clamps 3σ to
-     *       [SHAPE_ADAPT_GATE_FLOOR, raw spectrum_margin] — the raw value
-     *       is the cap, not this relaxed base (A-5 2026-10). The full
-     *       Step 3 gate (including the high-sensitivity scaling) is
+     *       noise-adaptive gate itself (update_auto_gate) FLOORS 3σ at
+     *       the raw spectrum_margin (round-6 R-threshold — the raw value
+     *       is the floor, not the A-5 2026-10 cap), and shape_gate_core()
+     *       floors this fallback back at the raw value too, so the −2
+     *       relaxation is never observable. The full Step 3 gate
+     *       (including the high-sensitivity scaling) is
      *       shape_gate_margin().
      */
     [[nodiscard]] uint8_t effective_spectrum_margin() const noexcept;
@@ -2479,12 +2485,13 @@ private:
      *         design (the user explicitly chose max weak-signal sensitivity).
      * @note SENS ADAPTIVE (sensitive_mode ON): returns the per-frame
      *       noise-adaptive gate measured by update_auto_gate() —
-     *       clamp(3σ_IQR, SHAPE_ADAPT_GATE_FLOOR, spectrum_margin) —
-     *       or effective_spectrum_margin() while no measurement exists yet
+     *       max(3σ_IQR, spectrum_margin) (R-THRESHOLD floor, round-6) —
+     *       or effective_spectrum_margin() FLOORED at spectrum_margin
+     *       while no measurement exists yet
      *       (auto_gate_ == 0 sentinel: first frame / chain disabled). Never
-     *       stricter than the user's raw value (SHAPE_ADAPT_* contract #1;
-     *       A-5: raw cap, not the relaxed Mar−2 base — the old base
-     *       collapsed the clamp to [8, 8] at defaults).
+     *       BELOW the user's raw value (SHAPE_ADAPT_* contract #1; round-6
+     *       inverted A-5's cap into a floor — in noise the gate may be
+     *       STRICTER than asked, but never weaker than the R line).
      * @note Shared by apply_shape_filters() Step 3, the normal-mode secondary
      *       candidate gate, the sweep fixed-threshold candidate gate, and the
      *       TBD narrowband guard's width elevation anchor. Keeping all four on
@@ -2533,8 +2540,9 @@ private:
      *       Callers MUST NOT reuse the buffer's ORDER afterwards — both
      *       current callers re-fill it from scratch later (Step 12 kurtosis,
      *       next frame's Step 1), so the contract holds.
-     * @note Takes p75 → IQR → 3σ, clamps to
-     *       [SHAPE_ADAPT_GATE_FLOOR, spectrum_margin] and stores
+     * @note Takes p75 → IQR → 3σ, FLOORS at spectrum_margin (round-6
+     *       R-threshold: the value can never sit under the cyan R line;
+     *       Mar < SHAPE_ADAPT_GATE_FLOOR still wins verbatim) and stores
      *       auto_gate_. Call immediately AFTER Step 1, i.e. strictly before
      *       this frame's candidate gates / shape chain / TBD anchors read
      *       shape_gate_margin(). sensitive_mode OFF → auto_gate_ = 0 (the

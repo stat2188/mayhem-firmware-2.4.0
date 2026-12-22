@@ -257,7 +257,8 @@ DroneSettingsView::DroneSettingsView(NavigationView& nav, const ScanConfig& conf
     // label back to "Sens"): it drives config_.sensitive_mode, the MASTER
     // sensitivity switch, of which the score is only the newest of five
     // effects —
-    //   (1) auto_gate_: per-frame 3σ noise-adaptive Step-3 gate,
+    //   (1) auto_gate_: per-frame 3σ noise-adaptive Step-3 gate, FLOORED at
+    //       the raw Mar (round-6 R-threshold — nothing below the R line),
     //   (2) SHAPE_ADAPT_* w² easing of Steps 5/6/7/9/10/11/12,
     //   (3) CFAR threshold −10 (analyze_spectrum_shape_multi),
     //   (4) MinW relaxation toward the spike floor,
@@ -544,13 +545,15 @@ DroneSettingsView::DroneSettingsView(NavigationView& nav, const ScanConfig& conf
     // "Mar" is the BASE of the Step-3 gate (README §14). The scanner applies
     // shape_gate_margin(): normal mode + Sens>75 → Mar + (Sens-75)/2
     // (fresh default Sens 85 → effective gate = Mar+5, so Mar=10 gates at 15);
-    // Sensitive ("Sens") mode → Mar is the CAP on the NOISE-ADAPTIVE gate
-    // clamp(3σ_IQR, 8, Mar) (A-5: raw Mar — the old Mar−2 cap collapsed
-    // the clamp to [8,8] at the default Mar 10) — in clean noise the gate
-    // opens below Mar, so
-    // ±5..10 here cannot cliff-kill a target the measured noise justifies
-    // (constants.hpp SHAPE_ADAPT_*). Single source of truth:
-    // DroneScanner::shape_gate_margin().
+    // Sensitive ("Sens") mode → Mar is the FLOOR of the NOISE-ADAPTIVE gate
+    // max(3σ_IQR, raw Mar) (round-6 R-threshold — the cyan "R" line's value:
+    // nothing is admitted below it; A-5 had Mar as the CAP, which let the
+    // gate sit under R; the older Mar−2 cap collapsed the clamp to [8,8] at
+    // the default Mar 10). In clean noise the gate equals Mar exactly; in
+    // noise 3σ rises above it with no cap — turning Mar UP always opens the
+    // gate (never stricter than the floor you set); below 8 an explicit
+    // tightening still wins verbatim (constants.hpp SHAPE_ADAPT_*).
+    // Single source of truth: DroneScanner::shape_gate_margin().
     field_spectrum_margin_.on_change = [this](int32_t v) {
         settings_.spectrum_margin = static_cast<uint8_t>(v);
         update_preview();

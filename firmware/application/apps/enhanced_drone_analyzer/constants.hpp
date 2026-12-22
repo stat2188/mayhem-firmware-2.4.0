@@ -718,18 +718,21 @@ constexpr uint32_t COLOR_DET_WINDOW = 0xFFFF0000;
 constexpr uint32_t COLOR_GATE_FLOOR = 0xFFFF00FF;
 
 /**
- * @brief RAW-Mar reference line (round-5, B3) — the second dashed line.
+ * @brief RAW-Mar THRESHOLD line (round-5 B3, made a real threshold in
+ *        round-6) — the second dashed line.
  * @note CYAN — deliberately a different hue from COLOR_GATE_FLOOR (magenta)
  *       so the two stay tellable apart in the 2-px dash pattern, and it is
  *       the hue spectrum_preview_widget.cpp already uses for its own "this is
  *       a REFERENCE, not data" line (the ratio line).
  * @note Drawn ONLY where it differs from the magenta line by at least one
  *       row (gate_raw_line_visible() in gate_line_math.hpp): it sits at
- *       min(shelf) + the raw config Mar, i.e. where your Mar knob WOULD put
- *       the admission bar, while the magenta line sits at the bar the
- *       detector actually used. In Sens mode Mar is only a CAP, so cyan is at
- *       or above magenta and the gap between them is the headroom Mar leaves
- *       over the real gate.
+ *       min(shelf) + the raw config Mar, i.e. the THRESHOLD nothing may be
+ *       detected under — the Sens gate is floored at this value
+ *       (auto_gate_from_iqr + the shape_gate_core floor), so cyan is at or
+ *       BELOW magenta and the gap (when drawn at all) is how much STRICTER
+ *       the noise-adaptive 3σ gate is than your Mar. They coincide on a
+ *       clean spectrum (gate == Mar) and the cyan line is suppressed —
+ *       one honest line at your threshold.
  */
 constexpr uint32_t COLOR_GATE_RAW = 0xFF00FFFF;
 
@@ -1809,7 +1812,8 @@ constexpr uint8_t WIDTH_FLOOR_CONTAM_DELTA_UNITS = 10;
  *       Step-3 gate) — see sweep_sensitivity.hpp::sweep_tbd_effective_threshold.
  *       This constant is the floor ONLY under the gate for the two degenerate
  *       cases: the first-frame placeholder gate (auto_gate_ sentinel → base
- *       Mar−2, which sits at 3 when Mar = 5) and mutex contention on the
+ *       Mar−2 FLOORED at raw Mar by shape_gate_core — round-6 R-threshold,
+ *       i.e. exactly Mar: 5 when Mar = 5) and mutex contention on the
  *       _try accessors (gate 0 → fail-open to exactly the pre-2026-12
  *       threshold, never fail-closed).
  * @note 5 units = 1.0 dB ≈ 2.5σ of the per-bin noise fluctuation around the
@@ -1878,19 +1882,23 @@ static_assert(TBD_WIDTH_ANCHOR_GATE_DIV > 0,
 // ============================================================================
 // Design contract (implementations: DroneScanner::update_auto_gate,
 // shape_gate_margin and apply_shape_filters in scanner.cpp):
-//   1) The Step-3 entry gate becomes NOISE-ADAPTIVE:
-//        gate = clamp(3σ_IQR, SHAPE_ADAPT_GATE_FLOOR, Mar_raw)
+//   1) The Step-3 entry gate becomes NOISE-ADAPTIVE, FLOORED at the raw
+//      user margin (R-THRESHOLD, round-6):
+//        gate = max(3σ_IQR, Mar_raw)        (Mar_raw < SHAPE_ADAPT_GATE_FLOOR
+//        → Mar wins verbatim, the A-5 tightening rule)
 //      where σ_IQR ≈ (p75 − p25) / 1.349 is estimated per frame from the
 //      same usable bins as the Step-1 noise floor, and Mar_raw is the RAW
-//      user spectrum_margin (A-5 2026-10: capping at the Sens-relaxed
-//      base Mar−2 collapsed the clamp to [8, 8] at the default Mar 10 —
-//      FLOOR == Mar−2 — and killed the measurement). In a CLEAN spectrum
-//      3σ sits under the floor → the gate OPENS to the floor (weak targets
-//      enter). In a NOISY spectrum it rises but is capped by the raw user
-//      Mar — Sens mode is never STRICTER than the user asked, so ±5..10
-//      clicks on "Mar" cannot cliff-kill a marginal peak the measured
-//      noise already justifies (the old failure mode: a hard gate cliff
-//      every marginal peak above it died on).
+//      user spectrum_margin — the SAME value the cyan "R" line draws, so
+//      no admission bar can ever sit below R (the A-5 2026-10 CAP is
+//      inverted: capping at Mar let the gate fall under R, which is
+//      exactly the "detections below R" class; the old base Mar−2 cap had
+//      additionally collapsed the clamp to [8, 8] at the default Mar 10 —
+//      FLOOR == Mar−2 — and killed the measurement). On a CLEAN spectrum
+//      3σ sits under Mar → the gate IS Mar (the threshold, never weaker).
+//      On a NOISY spectrum it rises above Mar with NO cap — the gate may
+//      be STRICTER than the user asked (contract #1's anti-false-positive
+//      direction; the gap the cyan line shows when drawn), never weaker
+//      than the threshold.
 //   2) Every downstream shape step (5-12) stays ACTIVE in Sens mode — NO
 //      more skipping — but its threshold eases with the stringency weight
 //      w ∈ [0..100] computed AFTER Step 3:
@@ -1900,10 +1908,10 @@ static_assert(TBD_WIDTH_ANCHOR_GATE_DIV > 0,
 //      nearly abstain right at the gate, converging fast to user values).
 //      sensitive_mode OFF forces w = 100 → every eased formula collapses
 //      to the exact user value (the legacy chain is byte-identical).
-// Defense in depth under the opened gate (w ≈ 0 targets must still clear):
+// Defense in depth under the floored gate (w ≈ 0 targets must still clear):
 // the absolute RSSI gate (Sens + hysteresis), neighbor-margin (2 dB),
 // confirm_count, NMS and the TBD resurrection veto are all unchanged.
-constexpr uint8_t SHAPE_ADAPT_GATE_FLOOR = 8;       // auto-gate floor (units): 1.6 dB ≈ 4σ at σ≈2
+constexpr uint8_t SHAPE_ADAPT_GATE_FLOOR = 8;       // "Mar wins verbatim" boundary (units): Mar below it is an explicit tightening
 constexpr uint8_t SHAPE_ADAPT_SLACK_UNITS = 20;     // w ramp width above the gate (4 dB)
 // SHAPE_ADAPT_MIN_WIDTH_RELAX was REMOVED (dependency audit, 2026-10): MinW is
 // a user band edge, not a noise-adaptive threshold. Easing it toward
@@ -1914,11 +1922,12 @@ constexpr uint8_t SHAPE_ADAPT_SLACK_UNITS = 20;     // w ramp width above the ga
 constexpr uint8_t SHAPE_ADAPT_SIGMA3_NUM = 22;      // 3σ ≈ IQR × 22/10 (σ ≈ IQR/1.349)
 constexpr uint8_t SHAPE_ADAPT_SIGMA3_DEN = 10;
 
-// The floor must sit STRICTLY below the default raw user Mar — otherwise
-// the clamp collapses to a single point (floor == cap) and the "gate
-// follows the noise" contract can never trigger at defaults (that is
-// exactly what A-5 fixed: the old cap Mar − 2 == FLOOR == 8 made the
-// auto-gate a constant at the shipped Mar 10).
+// The boundary must sit STRICTLY below the default raw user Mar — at the
+// shipped Mar 10 it keeps the default on the max(3σ, Mar) side of the
+// auto_gate_from_iqr() branch: "Mar wins VERBATIM" is for EXPLICIT
+// tightenings below 8 only. (Historically it also guarded the A-5 clamp
+// from collapsing to the single point floor == cap when the cap was
+// Mar − 2 == FLOOR == 8 at Mar 10 — the measurement-dead state A-5 fixed.)
 static_assert(SHAPE_ADAPT_GATE_FLOOR < DEFAULT_SPECTRUM_MARGIN,
     "SHAPE_ADAPT_GATE_FLOOR must sit strictly below the default user margin");
 static_assert(SHAPE_ADAPT_SLACK_UNITS > 0,
@@ -2144,7 +2153,7 @@ static_assert(SHAPE_SIM_THRESHOLD_STEP_PCT > 0 &&
 // process_spectrum_sweep() runs when
 //     (peak - min_usable_bin) < shape_gate_margin_try() / 2
 // while the detector of the SAME frame gates on
-//     (peak - p25) >= clamp(3s_IQR, SHAPE_ADAPT_GATE_FLOOR, raw Mar)
+//     (peak - p25) >= max(3s_IQR, raw Mar)   (R-threshold floor, round-6)
 // In Sens mode shape_gate_margin_try() returns the one-frame-STALE
 // auto_gate_. Nothing ties the stale value to the fresh one: the usable-bin
 // IQR jumps when a wideband interferer enters/leaves the band (p75 moves,
@@ -2157,8 +2166,11 @@ static_assert(SHAPE_SIM_THRESHOLD_STEP_PCT > 0 &&
 //
 // Proof of the repair (audit D-PRE-GATE, rev. 2 — cap = 2 ×
 // TBD_MIN_ELEVATION_UNITS = 10, was 2 × SHAPE_ADAPT_GATE_FLOOR = 20):
-//   returned/2 = TBD_MIN_ELEVATION_UNITS = 5
-//     <= SHAPE_ADAPT_GATE_FLOOR (8) <= fresh gate
+//   returned/2 = 5 = TBD_MIN_ELEVATION_UNITS
+//     <= raw Mar (settings clamp Mar >= 5) <= fresh gate
+//     (round-6 R floor: gate = max(3σ, Mar) >= Mar >= 5; before round-6
+//        the bound was SHAPE_ADAPT_GATE_FLOOR = 8 <= fresh gate, which
+//        silently assumed Mar >= 8)
 //     => detector-subset invariant holds (min_usable <= p25 makes
 //        margin_UI >= margin_det, so UI-fail implies detector-fail);
 //   returned/2 = 5 <= TBD_MIN_ELEVATION_UNITS
@@ -2172,17 +2184,20 @@ static_assert(SHAPE_SIM_THRESHOLD_STEP_PCT > 0 &&
 // branches yield base_cap, staleness is impossible) and
 // min(base_cap, 10)/2 <= base_cap holds for every base_cap >= 0, so it
 // needs no cap.
-// CLEAN-spectrum parity: auto_gate_ = FLOOR = 8 <= 10 there, so the cap
-// stays disengaged and the prefilter keeps its full ~30-cycle CPU saving;
-// it binds only on NOISY spectra (measured 3σ_IQR > 10, gate capped at
-// the raw Mar) and only ever
-// LOWERS the bar (fail-open direction), never raises it.
+// CLEAN-spectrum parity: auto_gate_ = raw Mar there (round-6), so the
+// cap binds whenever Mar > 10 and only ever LOWERS the prefilter bar
+// (fail-open direction), never raises it; at Mar <= 10 it is disengaged
+// and the prefilter keeps its full ~30-cycle CPU saving. The subset proof
+// above is unaffected by the R floor: min(gate, 10)/2 <= gate holds for
+// every gate >= 0.
 constexpr uint8_t SHAPE_ADAPT_PREFILTER_CAP =
     static_cast<uint8_t>(2u * static_cast<uint8_t>(TBD_MIN_ELEVATION_UNITS));
 
 static_assert(SHAPE_ADAPT_PREFILTER_CAP / 2u <= SHAPE_ADAPT_GATE_FLOOR,
     "SHAPE_ADAPT_PREFILTER_CAP must keep the prefilter half-gate at or below "
-    "the detector floor, otherwise the UI subset invariant cannot hold");
+    "the detector floor, otherwise the UI subset invariant cannot hold; with "
+    "the round-6 R floor the live bound is CAP/2 <= Mar (settings min 5) <= "
+    "gate — this assert keeps the historical Mar>=8 headroom too");
 
 // ============================================================================
 // CFAR Detection Constants (Constant False Alarm Rate)

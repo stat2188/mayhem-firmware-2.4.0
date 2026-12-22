@@ -92,7 +92,8 @@ namespace drone_analyzer {
  *       by CFAR/single-frame confirm in any one of them).
  * @note TBD_MIN_ELEVATION_UNITS stays as the floor under the gate for the
  *       two degenerate cases: the first-frame placeholder gate (auto_gate_
- *       sentinel 0 -> base Mar-2, which sits at 3 when Mar = 5) and mutex
+ *       sentinel 0 -> base Mar-2 FLOORED at raw Mar by shape_gate_core —
+ *       round-6 R-threshold, i.e. exactly Mar) and mutex
  *       contention on the _try accessors (gate 0 -> fail-open to exactly
  *       the pre-2026-12 threshold, never fail-closed).
  * @note MUST be consumed by every TBD decision (DB confirm, sweep confirm,

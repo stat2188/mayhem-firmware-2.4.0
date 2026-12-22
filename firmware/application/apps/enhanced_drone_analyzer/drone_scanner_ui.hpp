@@ -226,8 +226,9 @@ private:
     // Contention fallback cache for the EFFECTIVE Step-3 gate: the last non-0
     // value shape_gate_display_try() returned (build_gate_overlay). Used only
     // while the DATA_MUTEX is contended — the raw config value must NOT be the
-    // fallback (at Sens defaults Mar is a CAP: raw Mar is far above the
-    // detector's real admission bar). Cold cache (0) → margin_gate 0 → the
+    // fallback (in Sens mode the detector gates at max(3σ, raw Mar) >= raw
+    // Mar, so raw Mar judges LOOSER — never stricter — than the real
+    // admission bar). Cold cache (0) → margin_gate 0 → the
     // mirror's Step-3 is SKIPPED (a bar cannot be enforced from data we do
     // not have; the remaining gates still judge) — the documented residual,
     // never a silently-loosened number.
@@ -313,13 +314,15 @@ private:
         // the renderer draws NO line while invalid (never guess an anchor).
         // SRAM: 3 B per window (12 B total), inside the 256 B metadata budget.
         GateLineAnchor gate_line{};
-        // RAW-MAR REFERENCE ANCHOR (round-5, audit B3) — the SAME accumulator
+        // RAW-MAR THRESHOLD ANCHOR (round-5 B3, a REAL threshold since
+        // round-6) — the SAME accumulator
         // with the raw config spectrum_margin standing in for the per-frame
         // gate: min over the pass of (slice p25 + offset + Mar). It feeds
         // GateOverlay::line_bar_raw/line_gate_raw/line_valid_raw, i.e. the
-        // cyan "where your Mar knob would put the bar" line that shows how
-        // much headroom Mar leaves over the real admission bar (in Sens mode
-        // Mar is only a CAP, so this sits at or above gate_line's bar).
+        // cyan THRESHOLD line — the bar nothing is ever admitted under,
+        // since the detector's gate is floored at this Mar (it sits at or
+        // BELOW gate_line's bar; the gap when drawn shows how much stricter
+        // the noise-adaptive gate is than your floor).
         // Observed from the same slices (and the same drained frames) as
         // gate_line, so the two lines are comparable row-for-row; gate == 0
         // (Mar unset) is dropped by the helper exactly as for gate_line.
@@ -536,10 +539,11 @@ private:
      *         per-band line anchor (line_bar/line_gate/line_valid: each
      *         displayed band's pass-MINIMUM admission bar and the gate that
      *         produced it — the altitude the gate line is drawn AT) plus the
-     *         round-5 raw-Mar reference pair (line_bar_raw/line_gate_raw/
+     *         round-5 raw-Mar THRESHOLD pair (line_bar_raw/line_gate_raw/
      *         line_valid_raw: the same anchor computed with the raw config
      *         spectrum_margin instead of the per-frame gate — the cyan
-     *         "where your Mar knob would put the bar" line). 0 in
+     *         "no admission bar sits under this" line; the gate is floored
+     *         at this Mar since round-6). 0 in
      *         every field the snapshot cannot determine = that gate is off,
      *         per GateOverlay contract; on margin-gate mutex contention the
      *         CACHED last effective gate is used for the Step-3 judgement

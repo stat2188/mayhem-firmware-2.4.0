@@ -167,7 +167,7 @@ struct GateVerdict {
  *        correct across the added field. */
 enum class GateMode : uint8_t {
     Fixed = 0,     ///< normal mode: gate = Mar (+ rssi_sens/2 above Sens 75)
-    Adaptive = 1,  ///< sensitive_mode ON: gate = clamp(3σ, 8, Mar)
+    Adaptive = 1,  ///< sensitive_mode ON: gate = max(3σ, raw Mar) — R floor
 };
 
 /** @brief Gate overlay limits for spectrum visualization (Flash-resident).
@@ -233,16 +233,20 @@ struct GateOverlay {
                                   ///< altitude is the exact defect this field
                                   ///< removes (same honesty rule as FIX S-1
                                   ///< for gates that never run).
-    uint8_t  line_bar_raw[2]{};   ///< PER-BAND RAW-MAR REFERENCE bar (round-5,
-                                  ///< audit B3): min over the pass of
+    uint8_t  line_bar_raw[2]{};   ///< PER-BAND RAW-MAR THRESHOLD bar (round-5
+                                  ///< B3, a REAL threshold since round-6):
+                                  ///< min over the pass of
                                   ///< (slice p25 + sweep_shelf_offset + the RAW
                                   ///< config spectrum_margin). Same anchor
                                   ///< machinery as line_bar, with the user's
                                   ///< Mar knob standing in for the per-frame
-                                  ///< gate, so in Sens mode (Mar is only a CAP)
-                                  ///< this sits at or ABOVE line_bar and the
-                                  ///< gap is the headroom Mar leaves over the
-                                  ///< real admission bar. Drawn cyan, and only
+                                  ///< gate; the detector's gate is FLOORED
+                                  ///< at that Mar (gate = max(3σ, Mar)), so
+                                  ///< this sits at or BELOW line_bar — it is
+                                  ///< the bar no frame is ever judged under.
+                                  ///< The gap (when drawn) is how much
+                                  ///< STRICTER the adaptive gate is than the
+                                  ///< floor. Drawn cyan, and only
                                   ///< when it lands on a different ROW — see
                                   ///< gate_raw_line_visible().
     uint8_t  line_gate_raw[2]{};  ///< PER-BAND raw Mar that produced
@@ -462,15 +466,17 @@ struct GlyphLog {
  *                  the gate line and its key are NOT drawn (markers still are):
  *                  an unknown anchor must not be guessed — that guess was the
  *                  defect this parameter removes.
- * @param raw_line_bar This band's RAW-MAR reference bar (GateOverlay::
- *                  line_bar_raw[band], round-5 audit B3) — min over the pass
- *                  of (slice p25 + sweep_shelf_offset + the RAW config
- *                  spectrum_margin). Drawn CYAN (COLOR_GATE_RAW), dashed
- *                  1-on/3-off so it stays tellable from the magenta 2-on/2-off
- *                  line, and ONLY when gate_raw_line_visible() says it lands
- *                  on a different row — at the shipped defaults (Mar 10 vs a
- *                  gate in [8, 10]) the two coincide, and two coincident
- *                  lines are worse than one honest one.
+ * @param raw_line_bar This band's RAW-MAR THRESHOLD bar (GateOverlay::
+ *                  line_bar_raw[band], round-5 audit B3, a REAL threshold
+ *                  since round-6) — min over the pass of (slice p25 +
+ *                  sweep_shelf_offset + the RAW config spectrum_margin).
+ *                  The detector's gate is floored at this Mar, so nothing
+ *                  is admitted below it. Drawn CYAN (COLOR_GATE_RAW),
+ *                  dashed 1-on/3-off so it stays tellable from the magenta
+ *                  2-on/2-off line, and ONLY when gate_raw_line_visible()
+ *                  says it lands on a different row — on a clean spectrum
+ *                  (Mar 10 vs gate = max(3σ, 10) = 10) the two coincide,
+ *                  and two coincident lines are worse than one honest one.
  * @param raw_line_gate The raw Mar that produced raw_line_bar — the VALUE the
  *                  "RNNN" key reads back. 'R' never collides with the mode
  *                  letters 'm'/'M' of the real key.

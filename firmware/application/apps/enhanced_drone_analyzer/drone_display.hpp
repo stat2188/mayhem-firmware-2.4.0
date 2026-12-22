@@ -875,7 +875,7 @@ private:
      *       gate line at gate_overlay_.line_bar[band] (when that band's
      *       line_valid bit is set — keyed with line_gate[band]'s value, the
      *       gate that produced the drawn altitude, "mNNN"/"MNNN" per
-     *       gate_overlay_.gate_mode), the round-5 raw-Mar reference line at
+     *       gate_overlay_.gate_mode), the raw-Mar THRESHOLD line (round-5, a real threshold since round-6) at
      *       gate_overlay_.line_bar_raw[band] (cyan, keyed "RNNN", when that
      *       band's line_valid_raw bit is set AND it lands on a different row
      *       — gate_raw_line_visible()),
