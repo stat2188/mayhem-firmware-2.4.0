@@ -1014,7 +1014,8 @@ constexpr uint8_t MAX_SWEEP_WINDOWS = 4;
 /**
  * @brief Composite EMA decay factor for sweep persistence.
  * @note new_val = max(raw_val, (persist_val * DECAY) >> 8)
- * @note 224/256 = 0.875: signal decays to ~59% after 4 passes (~3s at 1.6s/pass)
+ * @note 224/256 = 0.875: signal decays to ~59% after 4 set_composite_data()
+ *       pushes (every spectrum tick, ≈0.1-0.5 s) — NOT after 4 sweep passes
  * @note Increased from 192 to retain weak signals longer between sweep cycles.
  * @note Range: 128 (fast fade) to 255 (slow fade)
  */

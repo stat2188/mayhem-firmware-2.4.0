@@ -211,6 +211,14 @@ public:
     void set_composite_data(const uint8_t* data, size_t size) noexcept;
 
     void set_sweep_range(FreqHz start, FreqHz end) noexcept {
+        if (start != sweep_freq_start_ || end != sweep_freq_end_) {
+            // RANGE CHANGE (audit F-6): the EMA persistence buffer holds the
+            // PREVIOUS range's columns — decaying it under the new range
+            // draws ghost bars at wrong frequencies for ~0.3-0.5 s. Drop the
+            // init flag so the next set_composite_data() re-copies the new
+            // range's raw values from scratch (no decay mixing).
+            composite_persist_initialized_ = false;
+        }
         sweep_freq_start_ = start;
         sweep_freq_end_ = end;
         dirty_flags_ |= DIRTY_SPEC;
@@ -226,6 +234,10 @@ public:
     }
     void set_sweep2_data(const uint8_t* data, size_t size) noexcept;
     void set_sweep2_range(FreqHz start, FreqHz end) noexcept {
+        if (start != sweep2_freq_start_ || end != sweep2_freq_end_) {
+            // RANGE CHANGE (audit F-6): band-2 twin of set_sweep_range().
+            sweep2_persist_initialized_ = false;
+        }
         sweep2_freq_start_ = start;
         sweep2_freq_end_ = end;
         dirty_flags_ |= DIRTY_SPEC;
@@ -339,6 +351,12 @@ public:
      */
     void set_gate_verdicts(const GateVerdict* a, size_t count_a,
                            const GateVerdict* b, size_t count_b) noexcept {
+        // PASS-BOUNDARY COHERENCE (F-2): any push is the just-ended pass's
+        // fresh verdict generation — clear the stale mark BEFORE the change
+        // detection below, so an identical re-push still ends the
+        // suppression window (otherwise content-equal verdicts would leave
+        // the overlay hidden for one extra pass).
+        gate_overlay_stale_ = false;
         // nullptr means "no verdicts from that side" regardless of the count
         // — never dereference a null array with a non-zero count.
         if (a == nullptr) count_a = 0;
@@ -375,6 +393,27 @@ public:
     void set_gate_overlay(const GateOverlay& overlay) noexcept {
         if (std::memcmp(&gate_overlay_, &overlay, sizeof(overlay)) == 0) return;
         gate_overlay_ = overlay;
+        invalidate_bands_full_repaint();
+    }
+
+    /** @brief Mark the stored gate overlay as belonging to a PREVIOUS pass.
+     *  @note WIRED: DroneScannerUI calls this (a) in enter_sweep_mode() — a
+     *        leftover overlay from the previous session must never paint on
+     *        the fresh chart — and (b) at the first frame of every new sweep
+     *        pass, right after the previous pass pushed its verdicts at pass
+     *        end. Until the next set_gate_verdicts(), render_gate_overlay()
+     *        draws only the always-on grey shelf floor line: the chart
+     *        beneath is already being re-swept / EMA-decayed and pass N's
+     *        markers over pass N+1's bars would claim gate results that were
+     *        never measured against them (audit F-2).
+     *  @note Change-detected: a repeated call is one byte compare; a real
+     *        transition forces ONE full band repaint — markers have no
+     *        shadow to diff, so the full path is what erases them.
+     *  Stack: ~0 bytes. SRAM: 0. No heap, no FP.
+     */
+    void set_gate_overlay_pass_boundary() noexcept {
+        if (gate_overlay_stale_) return;
+        gate_overlay_stale_ = true;
         invalidate_bands_full_repaint();
     }
 
@@ -631,6 +670,20 @@ private:
     // Gate overlay limits (what the detection chain evaluates against).
     // Stored per-band so sweep/DB can show different gates.
     GateOverlay gate_overlay_{};
+
+    // PASS-BOUNDARY COHERENCE (audit F-2): TRUE while the stored verdicts +
+    // gate lines were pushed by a pass that is NOT the one currently being
+    // drawn. Set by set_gate_overlay_pass_boundary() at sweep entry and at
+    // the first frame of every new pass; cleared by every set_gate_verdicts()
+    // push (pass end). While set, render_gate_overlay() suppresses the
+    // pass-scoped elements (markers, reject letters, magenta/cyan gate
+    // lines): pass N's verdicts judged pass N's bars, but pass N+1's chart
+    // has already re-swept — or EMA-decayed to black — those columns, so
+    // drawing them there would be a false gate claim. The grey shelf floor
+    // line STAYS: it is drawn from the band's CURRENT noise floor and makes
+    // no pass-scoped claim. SRAM: 1 byte. Cost: one extra full band repaint
+    // per pass (markers have no shadow — the full path erases them).
+    bool gate_overlay_stale_{false};
 
     // Per-window sweep waterfalls (one independent history per sweep window).
     // Each MiniWaterfall stores WATERFALL_MAX_ROWS(28) × 30 bytes = 840 bytes.
@@ -916,14 +969,22 @@ private:
         // round-5 raw-Mar pair is gated by its OWN bit (raw_ok): an unknown
         // admission bar must not hide the one reference we do know.
         const uint8_t bi = static_cast<uint8_t>(band.band_idx_ & 1u);
-        const bool line_ok =
-            ((gate_overlay_.line_valid >> bi) & 1u) != 0;
-        const bool raw_ok =
-            ((gate_overlay_.line_valid_raw >> bi) & 1u) != 0;
+        // PASS-BOUNDARY SUPPRESSION (audit F-2): the stored verdicts/lines
+        // were pushed by the PREVIOUS pass — force count 0 and both line
+        // bits off so render_gate_activity() draws only its always-on grey
+        // shelf floor (the band's CURRENT noise floor, no pass-scoped
+        // claim). Its prologue clears glyph_log first (gate_activity.cpp),
+        // so the anti-ghost contract holds unchanged. The early-out above
+        // still fires for the naturally-empty case; a NON-empty stale set
+        // falls through here to the shelf-only draw.
+        const bool line_ok = !gate_overlay_stale_ &&
+            (((gate_overlay_.line_valid >> bi) & 1u) != 0);
+        const bool raw_ok = !gate_overlay_stale_ &&
+            (((gate_overlay_.line_valid_raw >> bi) & 1u) != 0);
         render_gate_activity(
             painter,
             gate_verdicts_.data(),
-            gate_verdict_count_,
+            gate_overlay_stale_ ? size_t{0} : gate_verdict_count_,
             x0, y0, w, h,
             f_min, f_max,
             noise_floor,

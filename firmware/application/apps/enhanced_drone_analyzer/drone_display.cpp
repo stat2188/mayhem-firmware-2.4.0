@@ -1039,8 +1039,12 @@ void DroneDisplay::set_composite_data(const uint8_t* data, size_t size) noexcept
     const size_t copy_n = (size < COMPOSITE_SIZE) ? size : COMPOSITE_SIZE;
 
     // Apply EMA persistence: keep old data unless new data has a higher peak.
-    // Effectively max(raw, old * DECAY), which holds peaks steady between passes
-    // while letting noise floor decay toward zero.
+    // Effectively max(raw, old * DECAY). NOTE (audit F-5): the decay runs on
+    // EVERY push — update_sweep_pair_display() pushes on every spectrum tick
+    // — so an ABSENT peak drops to ~59% after 4 pushes (≈0.1-0.5 s), not
+    // "after 4 passes" as the README once said. A peak present in the new
+    // pass is re-measured (raw >= decayed) and holds at its raw level;
+    // cross-pass retention for absent signals is therefore seconds-fractions.
     //
     // CHANGE-DETECTION: the EMA loop tracks whether any persist byte actually
     // moved. When nothing changed (duplicate display-only frame, decay fully

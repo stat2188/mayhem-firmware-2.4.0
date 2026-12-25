@@ -630,7 +630,11 @@ DB Capture (normal scan mode):
 
 Composite Persistence (EMA):
   new_val = max(raw_val, (persist_val * DECAY) >> 8)
-  Signal decays to ~59% after 4 passes (~3s at 1.6s/pass)
+  Signal decays to ~59% after 4 pushes (audit F-5 fix: the decay runs per
+  set_composite_data() call — every spectrum tick — NOT per pass; the old
+  "4 passes / ~3 s" figure described the constant, not its cadence. A peak
+  absent from the next pass drops to ~7% after ~20 ticks (0.2-1.3 s); a
+  peak re-measured by the new pass holds at its raw value via the max()).
 
 Noise Floor Subtraction:
   Auto-computed from 15th percentile of EMA persistence buffer

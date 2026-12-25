@@ -1775,6 +1775,12 @@ void DroneScannerUI::enter_sweep_mode() noexcept {
     last_sweep2_range_start_ = 0;
     last_sweep2_range_end_ = 0;
     last_dual_sweep_mode_ = false;
+    // PASS-BOUNDARY COHERENCE (audit F-2): a leftover gate overlay from the
+    // previous sweep session (verdicts were cleared in exit_sweep_mode, but
+    // the gate LINES in gate_overlay_ are not) must never paint on the fresh
+    // chart — arm suppression NOW so the very first paint of this session is
+    // already clean; the first pass-end push re-opens the window.
+    drone_display_.set_gate_overlay_pass_boundary();
 
     // Save DB index BEFORE stopping scanner, then derive frequency from DB entry.
     // This ensures last_db_frequency_ == entries[last_db_index_].frequency,
@@ -1950,6 +1956,18 @@ void DroneScannerUI::on_sweep_spectrum(const ChannelSpectrum& spectrum, bool dis
     if (active_sweep_idx_ >= MAX_SWEEP_WINDOWS) {
         baseband::spectrum_streaming_stop();
         return;
+    }
+
+    // PASS-BOUNDARY COHERENCE (F-2): first frame after a completed pass —
+    // mark the stored gate overlay stale so every paint from here on (until
+    // this pass ends and pushes its own verdicts) suppresses the previous
+    // pass's markers/lines. Consumed BEFORE every branch below (incl. the
+    // entry-skip retune), so the flag can never be stranded; the setter is
+    // change-detected and its one full repaint rides the DIRTY_SPEC the
+    // composite push later in this handler raises on the same tick.
+    if (gate_boundary_pending_) {
+        gate_boundary_pending_ = false;
+        drone_display_.set_gate_overlay_pass_boundary();
     }
 
     // NOTE: streaming stays RUNNING continuously across sweep steps.
@@ -2156,6 +2174,13 @@ void DroneScannerUI::on_sweep_spectrum(const ChannelSpectrum& spectrum, bool dis
         // set_gate_verdicts() raises at most one DIRTY_SPEC band repaint per
         // pass, and every marker on screen is exactly the pass's own verdict.
         push_gate_verdicts();
+        // PASS-BOUNDARY COHERENCE (F-2): the display now holds THIS pass's
+        // verdicts (painted with the final image below). Arm suppression for
+        // the FIRST frame of the NEXT pass — pass N's markers must never be
+        // drawn over pass N+1's re-swept / EMA-decayed bars; the consume at
+        // the top of on_sweep_spectrum() happens before any paint of the new
+        // pass can run (same UI thread: handler → paint).
+        gate_boundary_pending_ = true;
 
         // Reset windows in this pair for next scan pass.
         // NOTE: Do NOT call reset_composite_persistence() here — the EMA
@@ -2815,7 +2840,10 @@ void DroneScannerUI::SweepWindow::reset() noexcept {
     // stale (possibly lower) bar from an old pass would draw a line below the
     // current frames' admission bar and claim rejections that never happened.
     // push_gate_verdicts() runs BEFORE this reset at pass end (the display
-    // keeps its own copy in GateOverlay until the next push).
+    // keeps its own copy in GateOverlay until the next push) — and from the
+    // next pass's first frame on that copy is SUPPRESSED by
+    // DroneDisplay::set_gate_overlay_pass_boundary() (audit F-2), so pass
+    // N's markers can never be drawn against pass N+1's fresh bars.
     gate_line = GateLineAnchor{};
     gate_line_raw = GateLineAnchor{};
     f_center = f_center_ini;
