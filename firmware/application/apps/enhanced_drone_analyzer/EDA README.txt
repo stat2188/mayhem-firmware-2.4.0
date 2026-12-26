@@ -1863,9 +1863,14 @@ Code Quality:
      - Removed in current version
      - Sweep mode partially addresses hopping signals
 
-  5. Audio alerts block during DAC write
-     - WM8731/AK4951 DAC write is blocking
-     - Brief audio glitches possible during heavy UI updates
+  5. Audio beeps block on the baseband message spin
+     - No DAC writes in audio_alerts.cpp (the old "WM8731/AK4951 DAC
+       write is blocking" note was stale) — each beep calls
+       baseband::request_audio_beep(), whose send_message() spins until
+       the M0 picks the message up (baseband_api.cpp:62)
+     - SOS cadence (~1 beep / 160 ms) keeps the spin negligible; the
+       LOW-priority per-frame path is rate-limited to 1 beep / 120 ms
+       (audit B3) so a flickering threat cannot stall the 60 Hz UI tick
 
   6. Sweep mode disables scanner thread
      - DB scanning stops during sweep

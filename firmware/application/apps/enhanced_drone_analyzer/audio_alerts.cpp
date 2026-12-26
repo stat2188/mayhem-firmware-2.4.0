@@ -235,6 +235,18 @@ void AudioAlertManager::play_alert(const AudioAlertConfig& config) noexcept {
     // LOW: single beep (only if no higher priority active)
     if (config.priority == AlertPriority::LOW) {
         if (current_priority_ >= AlertPriority::MEDIUM) return;
+        // SPAM GUARD (audit B3): after a LOW beep current_priority_ is
+        // already LOW, so the priority gate above never re-arms — a
+        // flickering LOW threat re-raises every frame and each beep is a
+        // baseband::send_message() spin inside the 60 Hz UI tick
+        // (baseband_api.cpp:62). A min interval bounds the spin rate
+        // (worst case ~8/s instead of ~60/s) without touching the SOS
+        // cadence: its shortest beep spacing is 80+80 = 160 ms > 120 ms,
+        // and a LOW following a just-finished higher alert is delayed by
+        // at most 120 ms. Interval is measured from the LAST actual beep
+        // (any priority), so suppressed calls do not reset the gate.
+        constexpr uint32_t LOW_BEEP_MIN_INTERVAL_MS = 120;
+        if ((now - last_beep_tick_) < LOW_BEEP_MIN_INTERVAL_MS) return;
         current_priority_ = AlertPriority::LOW;
         last_beep_tick_ = now;
         baseband::request_audio_beep(config.frequency_hz, config.sample_rate_hz, config.duration_ms);

@@ -47,8 +47,10 @@ public:
         // observed FA rate to ~100% and ratcheting the adapted threshold to
         // CFAR_THRESHOLD_MAX_X10 — a total sensitivity collapse. A
         // detection is a likely false alarm only when its margin BARELY
-        // exceeds the CFAR threshold it just passed (within 2x + 1 dB):
-        // noise spikes sit at 1-3 dB margin, real signals at 6+ dB. The
+        // exceeds the CFAR threshold it just passed (within 1x + 1 dB —
+        // was 2x + 1 dB, widened with the threshold: audit G4 ratchet
+        // guard below): noise spikes sit at 1-3 dB margin, real signals
+        // at 6+ dB. The
         // comparison uses the ADAPTED threshold (current_threshold_x10_,
         // the value find_peaks actually enforced this frame), converted
         // raw-units->dB at 5 units/dB (spectrum_value_to_dbm scale).
@@ -56,7 +58,18 @@ public:
         // shelf in dBm), so the difference is a true dB margin.
         const int32_t margin_dB = rssi - noise_floor_dBm;
         const int32_t thresh_dB = (static_cast<int32_t>(current_threshold_x10_) / 50) + 1;
-        const bool likely_false_alarm = detected && (margin_dB <= 2 * thresh_dB);
+        // RATCHET GUARD (audit G4): the band used to be 2*thresh_dB — it
+        // WIDENED as the adapted threshold rose, so raising the threshold
+        // pulled more real detections (6 dB margin at the CFAR max = exactly
+        // 2*3 dB) into the FA class, which raised the threshold further
+        // (bounded by the ±20 clamp, but pinning the adaptation at
+        // config+20 and costing ~0.4 dB in dense noise). 1x+1 still covers
+        // the documented noise-spike band (1-3 dB: at the default threshold
+        // 60/50+1+1 = 3 dB) while staying strictly below the 6+ dB
+        // real-signal floor at EVERY threshold value (worst case at
+        // CFAR_THRESHOLD_MAX_X10: 100/50+1+1 = 4 dB < 6), so the positive
+        // feedback loop can no longer touch real signals.
+        const bool likely_false_alarm = detected && (margin_dB <= thresh_dB + 1);
 
         history_[history_index_] = likely_false_alarm ? 1 : 0;
         history_index_ = (history_index_ + 1) % HISTORY_SIZE;

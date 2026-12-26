@@ -36,11 +36,26 @@ void ScannerThread::run() noexcept {
             const uint32_t interval_ms = scanner_.get_scan_interval_ms();
             const bool has_interval = (interval_ms > 0);
 
-            ErrorResult<FreqHz> freq_before = scanner_.get_current_frequency();
-
             ErrorCode err = scanner_.perform_scan_cycle();
-            if (err == ErrorCode::SUCCESS && freq_before.has_value()) {
-                message.freq = static_cast<int64_t>(freq_before.value());
+            // FREQUENCY LABEL (audit C1, dependency-verified): on_retune()
+            // installs this value as the UI's frame label
+            // (drone_scanner_ui.cpp on_channel_spectrum), so it MUST be the
+            // frequency the hardware is tuned to AFTER this cycle. The old
+            // pre-cycle read lagged exactly one hop: get_next_frequency()
+            // advances current_frequency_ BEFORE the tune (scanner.cpp:723
+            // -> :757), so during dwell N the radio sat on F_N while every
+            // frame was labelled F_{N-1} — detections mis-attributed to the
+            // previous DB entry, the straddle guard firing on a stale label
+            // and a wrong sweep-resume point (drone_scanner_ui.cpp:1792).
+            // Non-hop cycles (dwell / PAUSED / force-resume) return the same
+            // value as before; a tune failure still sends nothing (err !=
+            // SUCCESS). Sole consumer of RetuneMessage: on_retune() —
+            // verified by grep; no deadlock (DATA is taken only after
+            // perform_scan_cycle released it, same thread, same pattern as
+            // the old pre-cycle read).
+            ErrorResult<FreqHz> freq_after = scanner_.get_current_frequency();
+            if (err == ErrorCode::SUCCESS && freq_after.has_value()) {
+                message.freq = static_cast<int64_t>(freq_after.value());
                 message.range = 0;
                 EventDispatcher::send_message(message);
             }
