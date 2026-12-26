@@ -223,17 +223,6 @@ private:
     size_t db_entry_count_{0};
     FreqHz last_tuned_freq_{0};  // exact freq radio was tuned to when FFT was captured
     bool skip_next_fft_{false};  // skip first FFT after sweep entry (may be stale)
-    // PASS-BOUNDARY COHERENCE (audit F-2): armed at pair_complete right
-    // AFTER push_gate_verdicts() hands this pass's verdicts to the display;
-    // consumed at the TOP of the next on_sweep_spectrum() (first frame of
-    // the NEXT pass, incl. entry-skip ticks) via
-    // DroneDisplay::set_gate_overlay_pass_boundary(), so the paint after
-    // that frame suppresses the previous pass's markers/lines — while the
-    // pass-end paint still shows the final image WITH its own markers.
-    // Consumed before every branch: the flag can never be stranded (a
-    // leftover after mode exit becomes a redundant no-op on re-entry, where
-    // enter_sweep_mode() arms the boundary directly). SRAM: 1 B.
-    bool gate_boundary_pending_{false};
     // Contention fallback cache for the EFFECTIVE Step-3 gate: the last non-0
     // value shape_gate_display_try() returned (build_gate_overlay). Used only
     // while the DATA_MUTEX is contended — the raw config value must NOT be the
