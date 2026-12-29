@@ -1060,14 +1060,17 @@ below matches the scanner.cpp comments 1:1 (DB executes 13→15, sweep
       normal mode, Sens <= 75: gate = spectrum_margin (default 10 ≈ 2 dB)
       normal mode, Sens > 75:  gate = spectrum_margin + (Sens-75)/2
                                (fresh default Sens=85 → gate = 15)
-      Sensitive ("Sens") mode: gate = max(3σ_IQR, spectrum_margin)
+      Sensitive ("Sens") mode: gate = clamp(max(3σ_IQR, Mar), Mar, 2 × Mar)
                                — NOISE-ADAPTIVE (SHAPE_ADAPT_*): 3σ of the
                                usable-bin IQR measured per frame, FLOORED at
                                the RAW Mar (round-6 R-THRESHOLD: the cyan
                                "R" line's value — nothing is ever admitted
-                               below it). Clean noise → gate = Mar exactly;
-                               noisy → 3σ rises above Mar with no cap (the
-                               gate may be STRICTER than asked — the gap
+                               below it) and CAPPED at 2 × Mar (audit
+                               2026-12-29 anti-runaway). Clean noise → gate
+                               = Mar exactly; noisy → 3σ rises above Mar but
+                               never past 2 × Mar (at the default Mar 10:
+                               4 dB ceiling, vs 13.2-51 dB uncapped — the
+                               gate may be STRICTER than asked, the gap
                                the R line shows when drawn). Mar < 8 is an
                                explicit tightening and still wins verbatim
                                (A-5; round-6 inverted the old CAP: capping
@@ -1512,10 +1515,11 @@ default OFF; with it OFF every gate below runs at ANY signal strength):
 
 Sensitive ("Sens") Mode — ADAPTIVE shape (self-tuning, SHAPE_ADAPT_*):
   When ON the shape chain NEVER skips a step — instead:
-  1) the Step-3 gate becomes noise-adaptive: max(3σ_IQR, raw Mar)
+  1) the Step-3 gate becomes noise-adaptive: clamp(max(3σ_IQR, raw Mar), raw Mar, 2 × raw Mar)
      (the RAW user value is the FLOOR — round-6 R-THRESHOLD: nothing is
      ever admitted below the cyan "R" line; clean noise → gate = Mar
-     exactly, noise → 3σ rises above Mar with no cap, so Sens may be
+     exactly, noise → 3σ rises above Mar up to 2 × Mar (anti-runaway
+      CAP, audit 2026-12-29), so Sens may be
      STRICTER than asked. A-5 had Mar as the CAP, which let the gate sit
      under R; the older Mar−2 cap collapsed the clamp to [8,8] at the
      default Mar 10 and killed the measurement);
@@ -2218,7 +2222,7 @@ WiFi — ШИРОКОПОЛОСНЫЙ сигнал (20-40+ МГц), а окно 
   Updated:   2026-12-22 (round-6 "the R line is a REAL threshold": the cyan
              "R" line (COLOR_GATE_RAW, round-5) stopped being a reference
              and became an enforced FLOOR — in Sens mode the Step-3 gate is
-             now gate = max(3σ_IQR, raw Mar) >= raw Mar
+             now gate = clamp(max(3σ_IQR, raw Mar), raw Mar, 2 × raw Mar) >= raw Mar
              (auto_gate_from_iqr: the A-5 CAP inverted into a floor;
              shape_gate_core additionally floors the first-frame
              placeholder base Mar−2 at the raw Mar, so EVERY gate read —
@@ -2227,7 +2231,10 @@ WiFi — ШИРОКОПОЛОСНЫЙ сигнал (20-40+ МГц), а окно 
              verbatim"). Nothing (peak, track, TBD vote) can be admitted
              below the cyan line. Clean spectrum → gate = Mar exactly
              (the pair coincides and the cyan line is suppressed); noisy →
-             3σ rises above Mar with NO cap and the gap now reads
+             3σ rises above Mar up to SHAPE_ADAPT_GATE_CAP_MULTIPLIER × Mar (audit
+              2026-12-29 — round-6's uncapped floor reached 13.2-51 dB on a
+              busy spectrum and floored the TBD confirm bar the same way) and
+              the gap now reads
              "how much STRICTER the adaptive gate is than your floor" —
              the OPPOSITE of round-5's "headroom" reading, where Mar was a
              CAP and detections between the lines were legal. The magenta

@@ -171,13 +171,16 @@ struct ScanConfig {
     // Sensitive ("Sens") mode — ADAPTIVE shape: the chain keeps RUNNING,
     // its thresholds self-tune to the observed SNR (constants.hpp
     // SHAPE_ADAPT_* contract). When ON (default):
-    //   - the Step-3 gate becomes noise-adaptive: max(3σ_IQR,
-    //     spectrum_margin) — the raw user value is the FLOOR (round-6
-    //     R-threshold: nothing is admitted below the cyan R line). Clean
-    //     noise → gate = Mar exactly; noise → 3σ rises above Mar with no
-    //     cap, so Sens may be STRICTER than asked (A-5 had Mar as the CAP,
-    //     which let the gate sit under R; the older Mar−2 cap collapsed the
-    //     clamp to [8, 8] at the default Mar 10);
+    //   - the Step-3 gate becomes noise-adaptive: clamp(max(3σ_IQR,
+    //     spectrum_margin), spectrum_margin, 2 × spectrum_margin) — the raw
+    //     user value is the FLOOR (round-6 R-threshold: nothing is admitted
+    //     below the cyan R line) and 2× it is the anti-runaway CAP (audit
+    //     2026-12-29, shared with sweep_tbd_effective_threshold so the TBD
+    //     confirm bar cannot outgrow the admission bar). Clean noise →
+    //     gate = Mar exactly; noise → 3σ rises above Mar but never past
+    //     2 × Mar, so Sens may be STRICTER than asked inside that band only
+    //     (A-5 had Mar as the CAP, which let the gate sit under R; the older
+    //     Mar−2 cap collapsed the clamp to [8, 8] at the default Mar 10);
     //   - Steps 5-12 are NEVER skipped — each threshold eases with the
     //     weight w (peak distance above the gate, quadratic w² easing):
     //     marginal peaks are judged gently, strong peaks (gate + 4 dB) by

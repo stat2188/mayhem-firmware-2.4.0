@@ -1885,8 +1885,10 @@ static_assert(TBD_WIDTH_ANCHOR_GATE_DIV > 0,
 // shape_gate_margin and apply_shape_filters in scanner.cpp):
 //   1) The Step-3 entry gate becomes NOISE-ADAPTIVE, FLOORED at the raw
 //      user margin (R-THRESHOLD, round-6):
-//        gate = max(3σ_IQR, Mar_raw)        (Mar_raw < SHAPE_ADAPT_GATE_FLOOR
-//        → Mar wins verbatim, the A-5 tightening rule)
+//        gate = clamp(max(3σ_IQR, Mar_raw), Mar_raw,
+//                     SHAPE_ADAPT_GATE_CAP_MULTIPLIER × Mar_raw)
+//        (Mar_raw < SHAPE_ADAPT_GATE_FLOOR → Mar wins verbatim, the A-5
+//        tightening rule; the CAP bound saturates at 255)
 //      where σ_IQR ≈ (p75 − p25) / 1.349 is estimated per frame from the
 //      same usable bins as the Step-1 noise floor, and Mar_raw is the RAW
 //      user spectrum_margin — the SAME value the cyan "R" line draws, so
@@ -1896,10 +1898,13 @@ static_assert(TBD_WIDTH_ANCHOR_GATE_DIV > 0,
 //      additionally collapsed the clamp to [8, 8] at the default Mar 10 —
 //      FLOOR == Mar−2 — and killed the measurement). On a CLEAN spectrum
 //      3σ sits under Mar → the gate IS Mar (the threshold, never weaker).
-//      On a NOISY spectrum it rises above Mar with NO cap — the gate may
-//      be STRICTER than the user asked (contract #1's anti-false-positive
-//      direction; the gap the cyan line shows when drawn), never weaker
-//      than the threshold.
+//      On a NOISY spectrum it rises above Mar, bounded by
+//      SHAPE_ADAPT_GATE_CAP_MULTIPLIER × Mar (audit 2026-12-29 — round-6's
+//      uncapped floor let a busy band drive the gate to 13.2-51 dB and, via
+//      sweep_tbd_effective_threshold, took the multi-frame rescue down with
+//      it). Inside that band the gate is STRICTER than the user asked
+//      (contract #1's anti-false-positive direction; the gap the cyan line
+//      shows when drawn), never weaker than the threshold.
 //   2) Every downstream shape step (5-12) stays ACTIVE in Sens mode — NO
 //      more skipping — but its threshold eases with the stringency weight
 //      w ∈ [0..100] computed AFTER Step 3:
@@ -1923,6 +1928,30 @@ constexpr uint8_t SHAPE_ADAPT_SLACK_UNITS = 20;     // w ramp width above the ga
 constexpr uint8_t SHAPE_ADAPT_SIGMA3_NUM = 22;      // 3σ ≈ IQR × 22/10 (σ ≈ IQR/1.349)
 constexpr uint8_t SHAPE_ADAPT_SIGMA3_DEN = 10;
 
+// ROUND-6 ANTI-RUNAWAY CAP (audit 2026-12-29 — symptom "глушит
+// чувствительность"): the noise-adaptive gate may tighten the user's R bar
+// at most this many times, i.e. gate <= MULTIPLIER × Mar_raw (saturated to
+// 255 before the uint8 narrowing). Rationale, in units where
+// SHAPE_ADAPT_SLACK_UNITS = 20 = 4 dB (5 units/dB):
+//   - round-6 removed A-5's CAP and kept only the Mar FLOOR, so on a BUSY
+//     spectrum the gate tracked 3σ = IQR × 2.2 with NO upper bound:
+//     IQR 30 u (6 dB) -> gate 66 u = 13.2 dB; IQR >= 116 u -> 255 u = 51 dB.
+//     The same value feeds sweep_tbd_effective_threshold(), so the Step-3
+//     admission bar AND the TBD confirm floor went blind together — the
+//     "below-gate class is closed" decision inherited an uncapped gate and
+//     the multi-frame rescue path died with the single-frame one.
+//   - MULTIPLIER 1 would collapse the clamp back to gate == Mar, i.e. the
+//     A-5 state round-6 fixed ("the 3σ measurement is DEAD at defaults").
+//     2 keeps the measurement alive — 3σ may double the user's bar, the
+//     anti-false-positive direction round-6 wanted — while bounding it: at
+//     the shipped Mar 10 the ceiling is 20 u = 4 dB (vs 2 dB at A-5, vs
+//     13.2-51 dB uncapped), and it scales with the user's own bar.
+// Consumers: auto_gate_from_iqr() (SINGLE AUTHOR) -> auto_gate_ ->
+// shape_gate_core() -> every Step-3 gate, its display mirror
+// (shape_gate_display_try) and every sweep_tbd_* threshold, so detector,
+// magenta/cyan lines and the TBD bar stay byte-identical (audit DE-1).
+constexpr uint8_t SHAPE_ADAPT_GATE_CAP_MULTIPLIER = 2;
+
 // The boundary must sit STRICTLY below the default raw user Mar — at the
 // shipped Mar 10 it keeps the default on the max(3σ, Mar) side of the
 // auto_gate_from_iqr() branch: "Mar wins VERBATIM" is for EXPLICIT
@@ -1935,6 +1964,12 @@ static_assert(SHAPE_ADAPT_SLACK_UNITS > 0,
     "SHAPE_ADAPT_SLACK_UNITS must be non-zero (weight division)");
 static_assert(SHAPE_ADAPT_SIGMA3_DEN > 0,
     "SHAPE_ADAPT_SIGMA3_DEN must be non-zero (sigma division)");
+static_assert(SHAPE_ADAPT_GATE_CAP_MULTIPLIER >= 2,
+    "SHAPE_ADAPT_GATE_CAP_MULTIPLIER must leave the 3σ measurement alive "
+    "(1 collapses the clamp to gate == Mar: the A-5 measurement-dead state)");
+static_assert(static_cast<uint16_t>(DEFAULT_SPECTRUM_MARGIN) *
+                  SHAPE_ADAPT_GATE_CAP_MULTIPLIER <= 255u,
+    "the default user margin must stay under the uint8 gate ceiling after the cap");
 
 // ============================================================================
 // SENS = PARALLEL SHAPE EVALUATION (sensitive_mode ON) — constants

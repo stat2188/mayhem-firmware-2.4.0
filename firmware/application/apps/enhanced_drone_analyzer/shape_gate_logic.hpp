@@ -307,27 +307,35 @@ inline bool raw_fallback_engages(bool sens_parallel, uint16_t sim_armed,
 }
 
 /**
- * @brief SENS auto-gate core: 3σ from the usable-bin IQR with the RAW user
- *        margin as the FLOOR — never below the Mar the cyan "R" line draws
- *        (R-THRESHOLD, round-6; A-5 2026-10 had made Mar the CAP, which is
- *        exactly what let the gate sit under R — the "detections below R"
- *        class the threshold closes).
+ * @brief SENS auto-gate core: 3σ from the usable-bin IQR, with the RAW user
+ *        margin as the FLOOR and a bounded multiple of it as the CAP
+ *        (round-6 R-THRESHOLD + audit 2026-12-29 anti-runaway).
+ *        Floor side: never below the Mar the cyan "R" line draws (A-5 2026-10
+ *        had Mar as the CAP, which is exactly what let the gate sit under R —
+ *        the "detections below R" class round-6 closes).
+ *        Cap side: never above SHAPE_ADAPT_GATE_CAP_MULTIPLIER × Mar, so a
+ *        busy spectrum cannot drive the gate (and, through
+ *        sweep_tbd_effective_threshold, the TBD confirm floor) to the 13.2-51 dB
+ *        the uncapped round-6 formula reached.
  * @param iqr p75 − p25 of the usable bins (0 if p75 <= noise floor), as
  *        extracted by the caller from its Step-1 scratch buffer
  * @param mar_floor the RAW user spectrum_margin (never the Sens-relaxed
  *        base — the old Mar − 2 cap collapsed the clamp to [8, 8] at
  *        default Mar 10 and killed the measurement)
- * @return max(3σ, raw Mar): 3σ ≈ (IQR×22 + 5)/10 (σ ≈ IQR/1.349 × 3),
- *         never below the user Mar (the R threshold), saturated at 255
- *         BEFORE the uint8 narrowing; when the user tightened Mar below
- *         SHAPE_ADAPT_GATE_FLOOR, Mar still wins VERBATIM (A-5 rule kept —
- *         an explicit tightening is always respected exactly).
+ * @return clamp(max(3σ, raw Mar), raw Mar, MULTIPLIER × raw Mar):
+ *         3σ ≈ (IQR×22 + 5)/10 (σ ≈ IQR/1.349); never below the user Mar
+ *         (the R threshold), never above MULTIPLIER × it; the cap saturates
+ *         at 255 BEFORE the uint8 narrowing (mar <= 200 × 2 = 400 would
+ *         otherwise wrap — a bare cast would return 144 and violate the very
+ *         floor this function exists to enforce). Explicit tightening
+ *         (Mar < SHAPE_ADAPT_GATE_FLOOR) still wins VERBATIM, before the cap
+ *         is even evaluated — an explicit tightening is always respected
+ *         exactly (A-5 rule kept).
  * @note SINGLE AUTHOR shared by update_auto_gate() and the host-side
  *       R-threshold tests (audit: the test mirror of this clamp is gone).
- *       uint16 holds 255 × 22 + 5 = 5615 — the saturation at 255 precedes
- *       any uint8 narrowing (a bare cast would wrap 561 → 49 and violate
- *       the very floor this function exists to enforce).
- * Stack: ~6 bytes (uint16 temp). SRAM: 0. Flash: ~48 bytes. No FP.
+ *       Stack: ~8 bytes (uint16 temps, registers). SRAM: 0. Flash: ~64 bytes.
+ *       No FP. Every Step-3 gate, its display mirror and every sweep_tbd_*
+ *       threshold read this one value, so they cannot disagree (audit DE-1).
  */
 inline uint8_t auto_gate_from_iqr(uint8_t iqr, uint8_t mar_floor) noexcept {
     const uint16_t sigma3 = static_cast<uint16_t>(
@@ -336,11 +344,18 @@ inline uint8_t auto_gate_from_iqr(uint8_t iqr, uint8_t mar_floor) noexcept {
     // Explicit tightening (Mar < FLOOR): Mar wins verbatim, 3σ ignored —
     // unchanged A-5 rule; the returned value IS the R threshold there.
     if (mar_floor < SHAPE_ADAPT_GATE_FLOOR) return mar_floor;
-    // Saturate BEFORE the uint8 narrowing (see @note).
-    if (sigma3 > 255u) return 255u;
-    // R THRESHOLD (round-6): never below the user's Mar; 3σ may exceed it —
-    // the noise-adaptive, STRICTER direction survives (SHAPE_ADAPT_* #1).
-    return (sigma3 > mar_floor) ? static_cast<uint8_t>(sigma3) : mar_floor;
+    // ANTI-RUNAWAY CAP (audit 2026-12-29): the measurement may tighten the
+    // user's bar at most SHAPE_ADAPT_GATE_CAP_MULTIPLIER times. Saturated to
+    // 255 here so the narrowing below can never wrap.
+    uint16_t cap = static_cast<uint16_t>(mar_floor) *
+                   SHAPE_ADAPT_GATE_CAP_MULTIPLIER;
+    if (cap > 255u) cap = 255u;
+    const uint16_t measured = (sigma3 > cap) ? cap : sigma3;
+    // R THRESHOLD (round-6): never below the user's Mar; 3σ may exceed it up
+    // to the cap — the noise-adaptive, STRICTER direction survives
+    // (SHAPE_ADAPT_* #1), the runaway does not.
+    return (measured > mar_floor) ? static_cast<uint8_t>(measured)
+                                  : static_cast<uint8_t>(mar_floor);
 }
 
 // ============================================================================

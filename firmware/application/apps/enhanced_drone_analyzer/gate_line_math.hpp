@@ -61,9 +61,11 @@
  *   raw line = min_k(shelf_k + Mar)  =  min_k(shelf_k) + Mar
  * ROUND-6 (R-THRESHOLD) turns that reference into a REAL THRESHOLD: the
  * Sens gate is FLOORED at the raw Mar —
- *   gate = max(3σ, Mar) >= Mar   (auto_gate_from_iqr + the shape_gate_core
- *                                 floor; Mar < SHAPE_ADAPT_GATE_FLOOR still
- *                                 wins verbatim) —
+ *   gate = clamp(max(3σ, Mar), Mar, 2 × Mar) >= Mar   (auto_gate_from_iqr +
+ *                                 the shape_gate_core floor and the audit
+ *                                 2026-12-29 anti-runaway CAP; Mar <
+ *                                 SHAPE_ADAPT_GATE_FLOOR still wins
+ *                                 verbatim) —
  * so the raw line sits at or BELOW the real line: it is the bar no frame is
  * ever judged under, and the gap between the pair (drawn only when the noise
  * measurement pushes the real gate above the floor) is how much STRICTER the

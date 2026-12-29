@@ -546,13 +546,16 @@ DroneSettingsView::DroneSettingsView(NavigationView& nav, const ScanConfig& conf
     // shape_gate_margin(): normal mode + Sens>75 → Mar + (Sens-75)/2
     // (fresh default Sens 85 → effective gate = Mar+5, so Mar=10 gates at 15);
     // Sensitive ("Sens") mode → Mar is the FLOOR of the NOISE-ADAPTIVE gate
-    // max(3σ_IQR, raw Mar) (round-6 R-threshold — the cyan "R" line's value:
+    // clamp(max(3σ_IQR, raw Mar), raw Mar, 2 × raw Mar) (round-6 R-threshold
+    // + audit 2026-12-29 cap — the cyan "R" line's value:
     // nothing is admitted below it; A-5 had Mar as the CAP, which let the
     // gate sit under R; the older Mar−2 cap collapsed the clamp to [8,8] at
     // the default Mar 10). In clean noise the gate equals Mar exactly; in
-    // noise 3σ rises above it with no cap — turning Mar UP always opens the
-    // gate (never stricter than the floor you set); below 8 an explicit
-    // tightening still wins verbatim (constants.hpp SHAPE_ADAPT_*).
+    // noise 3σ rises above it but never past SHAPE_ADAPT_GATE_CAP_MULTIPLIER
+    // × Mar (audit 2026-12-29 — bounded so a busy band cannot drive the bar
+    // to 13-51 dB); turning Mar UP always opens the gate (never stricter
+    // than the floor you set); below 8 an explicit tightening still wins
+    // verbatim (constants.hpp SHAPE_ADAPT_*).
     // Single source of truth: DroneScanner::shape_gate_margin().
     field_spectrum_margin_.on_change = [this](int32_t v) {
         settings_.spectrum_margin = static_cast<uint8_t>(v);

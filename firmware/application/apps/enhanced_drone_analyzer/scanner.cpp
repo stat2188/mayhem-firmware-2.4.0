@@ -3117,15 +3117,19 @@ void DroneScanner::update_auto_gate(
     // the gate sit UNDER the cyan R line, i.e. below the user's own
     // threshold — the "detections below R" class). The raw Mar now FLOORS
     // the measurement: a clean frame returns exactly Mar (the R line's own
-    // value, never below it), a noisy frame tracks 3σ upward with NO cap
-    // (the gate may be STRICTER than Sens OFF's Mar + rssi_sens/2 — that
-    // direction is contract #1's anti-false-positive half, not a violation
-    // of it), and explicit tightening (Mar < FLOOR) still wins verbatim.
-    // SINGLE AUTHOR: the formula + floor live in shape_gate_logic.hpp
+    // value, never below it), a noisy frame tracks 3σ upward but never past
+    // SHAPE_ADAPT_GATE_CAP_MULTIPLIER × Mar (the anti-runaway CAP, audit
+    // 2026-12-29: the uncapped round-6 floor reached 13.2-51 dB on a busy
+    // spectrum and, through sweep_tbd_effective_threshold(), took the TBD
+    // confirm bar down with it). Within that band the gate may be STRICTER
+    // than Sens OFF's Mar + rssi_sens/2 — that direction is contract #1's
+    // anti-false-positive half, not a violation of it — and explicit
+    // tightening (Mar < FLOOR) still wins verbatim.
+    // SINGLE AUTHOR: the formula + floor + cap live in shape_gate_logic.hpp
     // auto_gate_from_iqr() — this call and the host-side R-threshold tests
     // consume the same body (the test's mirror of this clamp was deleted,
-    // audit F4 pattern). uint16 holds 255 × 22 + 5 = 5615 — no overflow;
-    // the value saturates at 255 BEFORE any uint8 narrowing.
+    // audit F4 pattern). The cap saturates at 255 BEFORE any uint8
+    // narrowing (mar <= 200 × 2 = 400 would otherwise wrap).
     auto_gate_ = auto_gate_from_iqr(iqr, config_.spectrum_margin);
 }
 

@@ -139,11 +139,37 @@ TEST_CASE("R-6: 3σ may exceed the Mar floor (noise adaptivity kept)") {
     // the pair separates (round-6 inverted A-5's cap into this floor).
     CHECK(auto_gate_from_iqr(10u, 15u) == 22);   // 22 > 15 -> 3σ wins
     CHECK(auto_gate_from_iqr(4u, 15u) == 15);    // 9 < 15 -> the floor
-    // Saturation BEFORE the uint8 narrowing: sigma3 = 561 at IQR 255 must
-    // clamp to 255 — a bare cast would wrap (561 -> 49) and break the very
-    // floor this function exists to enforce.
-    CHECK(auto_gate_from_iqr(255u, 10u) == 255u);
+    // ANTI-RUNAWAY CAP (audit 2026-12-29): the same silent-to-busy sweep no
+    // longer runs away to the uint8 ceiling. At Mar 10 the gate stops at
+    // SHAPE_ADAPT_GATE_CAP_MULTIPLIER × Mar (20 units = 4 dB), not 255
+    // (51 dB) — the uncapped value that also floored the TBD confirm bar
+    // through sweep_tbd_effective_threshold().
+    CHECK(auto_gate_from_iqr(255u, 10u) ==
+          static_cast<uint8_t>(10u * SHAPE_ADAPT_GATE_CAP_MULTIPLIER));
+    // Cap saturation still precedes the uint8 narrowing: Mar 255 x 2 = 510
+    // must clamp to 255, never wrap (510 -> 254 would sit UNDER the R floor).
     CHECK(auto_gate_from_iqr(255u, 255u) == 255u);
+}
+
+TEST_CASE("R-6 cap: gate stays inside [Mar, CAP_MULTIPLIER x Mar] for every input") {
+    // Property sweep over every settings-allowed Mar (5..200) and a wide IQR
+    // range: the R floor AND the new ceiling both hold, for the explicit-
+    // tightening branch (Mar < SHAPE_ADAPT_GATE_FLOOR) included.
+    for (uint16_t m = 5; m <= 200u; ++m) {
+        const uint8_t mar = static_cast<uint8_t>(m);
+        uint16_t cap = static_cast<uint16_t>(mar) * SHAPE_ADAPT_GATE_CAP_MULTIPLIER;
+        if (cap > 255u) cap = 255u;
+        for (uint16_t i = 0; i <= 255u; i += 5) {
+            const uint8_t gate = auto_gate_from_iqr(static_cast<uint8_t>(i), mar);
+            CHECK(gate >= mar);  // round-6 R threshold: never weaker than R
+            CHECK(gate <= cap);  // 2026-12-29: never stricter than 2x R
+        }
+        CHECK(auto_gate_from_iqr(255u, mar) >= mar);  // last unprobed IQR
+        CHECK(auto_gate_from_iqr(255u, mar) <= cap);
+    }
+    // The measurement stays ALIVE: multiplier 1 would collapse the clamp to
+    // gate == Mar (the A-5 "3σ is dead at defaults" state round-6 fixed).
+    CHECK(auto_gate_from_iqr(10u, 15u) > 15u);
 }
 
 // ---------------------------------------------------------------------------
